@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f6a56" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="近代史冲刺" />
+  <title>近代史 26秋冲刺台 · 30空闭卷提分小程序</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
+  <link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sticky Frosted Topbar -->
+    <header class="topbar">
+      <button class="brand" id="btn-home-brand" type="button" aria-label="返回首页">
+        <span class="brand-badge">近</span>
+        <span class="brand-text">
+          <span class="brand-title">近代史 26秋</span>
+          <span class="brand-sub" id="countdown-text">距 1.6 早八剩 6 天</span>
+        </span>
+      </button>
+
+      <nav class="nav-tabs" aria-label="主导航">
+        <button class="nav-tab active" data-view="home" type="button">📋 试卷</button>
+        <button class="nav-tab" data-view="flashcards" type="button">🃏 翻卡</button>
+        <button class="nav-tab" data-view="study" type="button">📝 刷题</button>
+        <button class="nav-tab" data-view="mock" type="button">🎯 模考</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="icon-btn" id="btn-search" type="button" title="全局搜题 / 搜翻卡" aria-label="搜索">🔍</button>
+        <button class="icon-btn" id="btn-cheat" type="button" title="考前速查小抄（勘误/地理/年份）" aria-label="速查小抄">📖</button>
+        <button class="icon-btn" id="btn-settings" type="button" title="设置与进度备份" aria-label="设置">⚙️</button>
+      </div>
+    </header>
+
+    <!-- Main Views Container -->
+    <main class="main-content">
+      <!-- VIEW 1: HOME / DASHBOARD -->
+      <section class="view active" id="view-home"></section>
+
+      <!-- VIEW 2: 3D FLASHCARDS -->
+      <section class="view" id="view-flashcards"></section>
+
+      <!-- VIEW 3: PRACTICE / STUDY -->
+      <section class="view" id="view-study"></section>
+
+      <!-- VIEW 4: TIMED MOCK EXAM -->
+      <section class="view" id="view-mock"></section>
+    </main>
+  </div>
+
+  <!-- MODAL: GLOBAL SEARCH -->
+  <div class="modal-backdrop hidden" id="modal-search" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🔍 全局搜题 / 搜翻卡</h3>
+        <button class="modal-close" data-close="modal-search" type="button">✕</button>
+      </div>
+      <div class="search-controls">
+        <input type="text" id="search-input" class="text-input" placeholder="输入关键词，如：宜昌、南学会、傅兰雅、1905、进化团..." autocomplete="off" />
+        <select id="search-scope" class="select-input">
+          <option value="all">全部范围</option>
+          <option value="fc">🃏 仅翻卡</option>
+          <option value="fill">核心填空</option>
+          <option value="fusion">选择变填空</option>
+          <option value="geo">地理与条约</option>
+          <option value="mcq">分章单选</option>
+          <option value="past">真题与平替</option>
+          <option value="cloze">史料与论述</option>
+        </select>
+      </div>
+      <div class="search-meta" id="search-meta">输入任意人名、条约、报刊、年份或地名即可秒搜</div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: CHEAT SHEET (勘误/难字/地理/年份/归类) -->
+  <div class="modal-backdrop hidden" id="modal-cheat" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>📖 考前速查小抄（老师真题DNA精华）</h3>
+        <button class="modal-close" data-close="modal-cheat" type="button">✕</button>
+      </div>
+      <div class="cheat-tabs" id="cheat-tabs"></div>
+      <div class="cheat-body" id="cheat-body"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: SETTINGS & BACKUP -->
+  <div class="modal-backdrop hidden" id="modal-settings" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⚙️ 偏好设置与进度备份</h3>
+        <button class="modal-close" data-close="modal-settings" type="button">✕</button>
+      </div>
+      <div class="settings-body">
+        <label class="toggle-row">
+          <span>
+            <strong>单选/融合题答对后自动切下一题</strong>
+            <small>开启后 0.65 秒自动跳转，刷题节奏更流畅</small>
+          </span>
+          <input type="checkbox" id="opt-auto-next" />
+        </label>
+        <label class="toggle-row">
+          <span>
+            <strong>默认优先只刷 ★A 级必背题</strong>
+            <small>隐藏生僻洋将领与冷门细节，专攻高危拉分点</small>
+          </span>
+          <input type="checkbox" id="opt-only-a" />
+        </label>
+        <div class="info-banner">
+          <strong>考务备忘：</strong>2027年1月6日（周三）08:00–10:00 · 教二109 · 闭卷 2 小时（开考前须交课程论文纸质打印件）。30空填空全从马工程上册各章平均出题，去年原题不复考。
+        </div>
+        <div class="settings-actions">
+          <button class="btn btn-soft" id="btn-export" type="button">📤 导出进度</button>
+          <button class="btn btn-soft" id="btn-import" type="button">📥 导入进度</button>
+          <input type="file" id="import-file" accept=".json" class="hidden" />
+          <button class="btn btn-danger-soft" id="btn-reset-all" type="button">🗑️ 清空记录</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div class="toast" id="toast" aria-live="polite"></div>
+
+  <script src="./data.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
