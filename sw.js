@@ -1,4 +1,4 @@
-const CACHE_NAME = "jds-26fall-v4";
+const CACHE_NAME = "jds-26fall-v5";
 const ASSETS = ["./", "./index.html", "./styles.css", "./data.js", "./app.js", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (e) => {
