@@ -116,7 +116,8 @@
           <input type="checkbox" id="opt-only-a" />
         </label>
         <div class="info-banner">
-          <strong>考务备忘：</strong>2027年1月6日（周三）08:00–10:00 · 教二109 · 闭卷 2 小时（开考前须交课程论文纸质打印件）。30空填空全从马工程上册各章平均出题，去年原题不复考。
+          <strong>考务备忘：</strong>2027年1月6日（周三）08:00–10:00 · 教二109 · 闭卷 2 小时（开考前须交课程论文纸质打印件）。30空填空全从马工程上册各章平均出题，去年原题不复考。<br>
+          <span style="opacity:0.85;">版本 v2.1：自动记忆上次做题位置 · 首次做错自动入错题本，每题须反复写对满 3 遍才标为「已掌握」。</span>
         </div>
         <div class="settings-actions">
           <button class="btn btn-soft" id="btn-export" type="button">📤 导出进度</button>
@@ -125,6 +126,17 @@
           <button class="btn btn-danger-soft" id="btn-reset-all" type="button">🗑️ 清空记录</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- MODAL: RESUME LAST PROGRESS -->
+  <div class="modal-backdrop hidden" id="modal-resume" role="dialog" aria-modal="true">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <h3 id="resume-modal-title">🔖 检测到上次刷题进度</h3>
+        <button class="modal-close" data-close="modal-resume" type="button">✕</button>
+      </div>
+      <div class="resume-modal-body" id="resume-modal-body"></div>
     </div>
   </div>
 
