@@ -5,11 +5,15 @@
   const WRONG_REQUIRED_PASSES = 3;
 
   const defaultProgress = () => ({
-    qState: {},        // id -> "ok" | "fuzzy" | "wrong"
-    wrongBook: {},     // id -> { passCount: 0..2, required: 3, wrongCount: 1+, addedAt, lastWrongAt, lastPassAt }
-    fcState: {},       // id -> "ok" | "wrong"
-    lastStudy: null,   // { deck, title, qid, qPreview, chLabel, idx, total, ch, onlyA, onlyWrong, strategy, queueIds, updatedAt }
-    deckCursors: {},   // deckId -> same snapshot as lastStudy
+    qState: {},          // id -> "ok" | "fuzzy" | "wrong"
+    wrongBook: {},       // id -> { passCount: 0..2, required: 3, wrongCount: 1+, addedAt, lastWrongAt, lastPassAt }
+    wrongGraduated: {},  // id -> { graduatedAt, totalWrongCount }
+    fcState: {},         // id -> "ok" | "wrong"
+    lastStudy: null,     // { deck, title, round, qid, qPreview, chLabel, idx, total, ch, onlyA, strategy, queueIds, updatedAt }
+    deckCursors: {},     // deckId -> same snapshot as lastStudy
+    deckRounds: {},      // deckId -> current round number (1, 2, 3...)
+    lastWrongBook: null, // { qid, qPreview, chLabel, idx, total, round, filter, queueIds, updatedAt }
+    wbRound: 1,          // current round number in independent Wrong Book system
     lastFlashcard: null, // { id, qPreview, chLabel, cat, ch, unmasteredOnly, shuffled, idx, total, updatedAt }
     todayDate: todayStr(),
     todayCount: 0,
@@ -29,8 +33,11 @@
     const parsed = Object.assign(defaultProgress(), rawObj || {});
     parsed.qState = parsed.qState && typeof parsed.qState === "object" ? parsed.qState : {};
     parsed.wrongBook = parsed.wrongBook && typeof parsed.wrongBook === "object" ? parsed.wrongBook : {};
+    parsed.wrongGraduated = parsed.wrongGraduated && typeof parsed.wrongGraduated === "object" ? parsed.wrongGraduated : {};
     parsed.fcState = parsed.fcState && typeof parsed.fcState === "object" ? parsed.fcState : {};
     parsed.deckCursors = parsed.deckCursors && typeof parsed.deckCursors === "object" ? parsed.deckCursors : {};
+    parsed.deckRounds = parsed.deckRounds && typeof parsed.deckRounds === "object" ? parsed.deckRounds : {};
+    parsed.wbRound = Math.max(1, Number(parsed.wbRound) || 1);
 
     // Migrate & reconcile qState <-> wrongBook
     for (const [qid, st] of Object.entries(parsed.qState)) {
@@ -48,12 +55,16 @@
       const pass = (wb && Number(wb.passCount)) || 0;
       if (pass >= req) {
         delete parsed.wrongBook[qid];
+        parsed.wrongGraduated[qid] = parsed.wrongGraduated[qid] || { graduatedAt: Date.now(), totalWrongCount: (wb && wb.wrongCount) || 1 };
         parsed.qState[qid] = "ok";
       } else {
         parsed.wrongBook[qid] = Object.assign({ passCount: 0, required: WRONG_REQUIRED_PASSES, wrongCount: 1, addedAt: Date.now() }, wb, { passCount: pass, required: req });
         parsed.qState[qid] = "wrong";
       }
     }
+    // Remove legacy wrong_book cursor from normal deckCursors
+    if (parsed.deckCursors.wrong_book) delete parsed.deckCursors.wrong_book;
+    if (parsed.lastStudy && parsed.lastStudy.deck === "wrong_book") parsed.lastStudy = null;
 
     if (parsed.todayDate !== todayStr()) {
       parsed.todayDate = todayStr();
@@ -72,10 +83,19 @@
     }
   }
 
+  function updateNavWrongBadge() {
+    const badge = document.querySelector("#nav-wb-badge");
+    if (!badge) return;
+    const cnt = Object.keys(state.prog.wrongBook || {}).filter((id) => isInWrongBook(id)).length;
+    badge.textContent = String(cnt);
+    badge.classList.toggle("hidden", cnt === 0);
+  }
+
   function saveProgress() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state.prog));
     } catch {}
+    updateNavWrongBadge();
   }
 
   const state = {
@@ -89,21 +109,51 @@
     fcOrder: DATA.flashcards.map((c) => c.id),
     fcIdx: 0,
     fcFlipped: false,
-    fcPendingResume: null, // stashed on boot so switching to Flashcards can offer one-tap resume without overwriting
-    // Study
+    fcPendingResume: null,
+    // System 1: Normal Study (with correction gate & per-round shuffling)
     studyDeck: "smart",
     studyTitle: "智能冲刺",
+    studyRound: 1,
     studyQueue: [],
     studyIdx: 0,
-    studyWrongOnly: false,
-    studyAnswered: {}, // qid -> { userVal, ok, revealed, hint, wbResult }
+    studyRoundComplete: false,
+    studyAnswered: {}, // qid -> { submitted, vals, okFlags, ok, revealed, hint, needCorrection, correcting, correctedOnce, choice }
+    // System 2: Independent Wrong-Book System (3 passes to release, shuffled every round)
+    wbMode: "list",    // "list" | "drill"
+    wbFilter: "all",   // "all" | "0" | "1" | "2" | "graduated"
+    wbQueue: [],
+    wbIdx: 0,
+    wbAnswered: {},    // qid -> { submitted, vals, okFlags, ok, revealed, hint, choice, wbResult }
     // Mock exam
-    mockActive: null, // { paper, idx, answers: {}, submitted: false, secLeft: 1500, timerId: null }
+    mockActive: null,
     // Cheat sheet
     cheatTab: "errata",
   };
 
-  // ===== WRONG BOOK (3-PASS MASTERY) & CHECKPOINT HELPERS =====
+  // ===== SHUFFLE, WRONG-BOOK & CHECKPOINT HELPERS =====
+  function shuffleArray(items, prevIds = null) {
+    const arr = items.slice();
+    if (arr.length <= 1) return arr;
+    const isSame = (cand) => {
+      if (!Array.isArray(prevIds) || !prevIds.length) return false;
+      const candIds = cand.map((x) => x.id);
+      if (candIds.length === prevIds.length && candIds.every((id, i) => id === prevIds[i])) return true;
+      if (candIds.length > 1 && candIds[0] === prevIds[0]) return true;
+      return false;
+    };
+    for (let attempt = 0; attempt < 6; attempt++) {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      if (!isSame(arr)) break;
+    }
+    if (isSame(arr) && arr.length > 1) {
+      [arr[0], arr[arr.length - 1]] = [arr[arr.length - 1], arr[0]];
+    }
+    return arr;
+  }
+
   function getWrongEntry(qid) {
     const wb = state.prog.wrongBook && state.prog.wrongBook[qid];
     if (!wb) return null;
@@ -115,6 +165,10 @@
     return Boolean(getWrongEntry(qid));
   }
 
+  function getActiveWrongQuestions() {
+    return DATA.questions.filter((q) => isInWrongBook(q.id));
+  }
+
   function addToWrongBook(qid) {
     if (!state.prog.wrongBook) state.prog.wrongBook = {};
     const existing = getWrongEntry(qid);
@@ -124,6 +178,9 @@
       existing.lastWrongAt = Date.now();
     } else {
       isNew = true;
+      if (state.prog.wrongGraduated && state.prog.wrongGraduated[qid]) {
+        delete state.prog.wrongGraduated[qid];
+      }
       state.prog.wrongBook[qid] = {
         passCount: 0,
         required: WRONG_REQUIRED_PASSES,
@@ -137,30 +194,32 @@
     return { entry: state.prog.wrongBook[qid], isNew };
   }
 
-  function recordCorrectAttempt(qid) {
+  // ONLY called inside the independent Wrong-Book System!
+  function recordWrongBookPass(qid) {
     const wb = getWrongEntry(qid);
-    if (wb) {
-      const req = wb.required || WRONG_REQUIRED_PASSES;
-      wb.passCount = (wb.passCount || 0) + 1;
-      wb.lastPassAt = Date.now();
-      if (wb.passCount >= req) {
-        delete state.prog.wrongBook[qid];
-        state.prog.qState[qid] = "ok";
-        saveProgress();
-        return { mastered: true, fromWrongBook: true, passCount: req, required: req };
-      } else {
-        state.prog.qState[qid] = "wrong";
-        saveProgress();
-        return { mastered: false, fromWrongBook: true, passCount: wb.passCount, required: req };
-      }
+    if (!wb) {
+      state.prog.qState[qid] = "ok";
+      saveProgress();
+      return { released: true, passCount: WRONG_REQUIRED_PASSES, required: WRONG_REQUIRED_PASSES };
     }
-    state.prog.qState[qid] = "ok";
+    const req = wb.required || WRONG_REQUIRED_PASSES;
+    wb.passCount = (wb.passCount || 0) + 1;
+    wb.lastPassAt = Date.now();
+    if (wb.passCount >= req) {
+      const totalWrongCount = wb.wrongCount || 1;
+      delete state.prog.wrongBook[qid];
+      if (!state.prog.wrongGraduated) state.prog.wrongGraduated = {};
+      state.prog.wrongGraduated[qid] = { graduatedAt: Date.now(), totalWrongCount };
+      state.prog.qState[qid] = "ok";
+      saveProgress();
+      return { released: true, passCount: req, required: req };
+    }
+    state.prog.qState[qid] = "wrong";
     saveProgress();
-    return { mastered: true, fromWrongBook: false, passCount: 1, required: 1 };
+    return { released: false, passCount: wb.passCount, required: req };
   }
 
   function getDeckTitle(deck) {
-    if (deck === "wrong_book") return "错题本·3遍掌握";
     if (deck === "smart") {
       const stratLabels = { balanced: "智能冲刺·均衡", second_half: "智能冲刺·4–7章", high_risk: "智能冲刺·高危平替" };
       return stratLabels[state.prog.strategy] || "智能冲刺";
@@ -171,10 +230,11 @@
 
   function saveStudyCheckpoint() {
     const q = state.studyQueue[state.studyIdx];
-    if (!q) return;
+    if (!q || state.studyRoundComplete) return;
     const snap = {
       deck: state.studyDeck,
       title: state.studyTitle,
+      round: state.studyRound || 1,
       qid: q.id,
       qPreview: q.q.replace(/\s+/g, " ").slice(0, 26),
       chLabel: q.chLabel,
@@ -182,7 +242,6 @@
       total: state.studyQueue.length,
       ch: state.prog.chapterFilter,
       onlyA: Boolean(state.prog.onlyA),
-      onlyWrong: Boolean(state.studyWrongOnly),
       strategy: state.prog.strategy,
       queueIds: state.studyQueue.map((x) => x.id),
       updatedAt: Date.now(),
@@ -190,6 +249,23 @@
     state.prog.lastStudy = snap;
     if (!state.prog.deckCursors) state.prog.deckCursors = {};
     state.prog.deckCursors[state.studyDeck] = snap;
+    saveProgress();
+  }
+
+  function saveWrongBookCheckpoint() {
+    const q = state.wbQueue[state.wbIdx];
+    if (!q) return;
+    state.prog.lastWrongBook = {
+      qid: q.id,
+      qPreview: q.q.replace(/\s+/g, " ").slice(0, 26),
+      chLabel: q.chLabel,
+      idx: state.wbIdx,
+      total: state.wbQueue.length,
+      round: state.prog.wbRound || 1,
+      filter: state.wbFilter,
+      queueIds: state.wbQueue.map((x) => x.id),
+      updatedAt: Date.now(),
+    };
     saveProgress();
   }
 
@@ -325,13 +401,13 @@
     state.view = v;
     $$(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
     $$(".view").forEach((el) => el.classList.toggle("active", el.id === `view-${v}`));
+    updateNavWrongBadge();
     if (v === "home") renderHome();
     else if (v === "flashcards") renderFlashcards();
     else if (v === "study") {
       if (!state.studyQueue.length) {
         if (state.prog.lastStudy) {
-          openResumeModal(state.prog.lastStudy, () => startStudyFresh("smart"), "重新开始智能冲刺");
-          // Show home behind modal until user picks, or load smart if cancelled
+          openResumeModal(state.prog.lastStudy, () => startStudyFresh("smart", null, true), "🔀 打乱顺序，开启新一轮智能冲刺");
           state.view = "home";
           $$(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.view === "home"));
           $$(".view").forEach((el) => el.classList.toggle("active", el.id === "view-home"));
@@ -342,16 +418,19 @@
       } else {
         renderStudy();
       }
+    } else if (v === "wrongbook") {
+      renderWrongBook();
     } else if (v === "mock") renderMock();
     window.scrollTo({ top: 0, behavior: "instant" });
   }
 
-  function openResumeModal(snap, onFresh, freshLabel = "从头开始刷本套题") {
+  function openResumeModal(snap, onFresh, freshLabel = "🔀 重新打乱顺序，开启新一轮") {
     const titleEl = $("#resume-modal-title");
     const bodyEl = $("#resume-modal-body");
     const qObj = DATA.questions.find((x) => x.id === snap.qid);
     const preview = qObj ? qObj.q.replace(/\s+/g, " ").slice(0, 42) : (snap.qPreview || "");
-    const posText = `第 ${(snap.idx || 0) + 1} / ${snap.total || "?"} 题`;
+    const roundTxt = snap.round ? `第${snap.round}轮 · ` : "";
+    const posText = `${roundTxt}第 ${(snap.idx || 0) + 1} / ${snap.total || "?"} 题`;
     const ago = fmtAgo(snap.updatedAt);
 
     titleEl.textContent = `🔖 继续「${snap.title || getDeckTitle(snap.deck)}」？`;
@@ -361,8 +440,8 @@
         <div class="resume-snapshot-q">“${esc(preview)}${preview.length >= 42 ? "…" : ""}”</div>
       </div>
       <div class="resume-modal-btns">
-        <button class="btn btn-primary" id="btn-resume-continue" type="button">▶ 按上次进度继续（从${esc(posText)}接着做）</button>
-        <button class="btn btn-soft" id="btn-resume-fresh" type="button">↺ ${esc(freshLabel)}</button>
+        <button class="btn btn-primary" id="btn-resume-continue" type="button">▶ 按上次进度继续（从第 ${(snap.idx || 0) + 1}/${snap.total || "?"} 题接着做）</button>
+        <button class="btn btn-soft" id="btn-resume-fresh" type="button">${esc(freshLabel)}</button>
       </div>
     `;
     openModal("modal-resume");
@@ -377,16 +456,13 @@
   }
 
   function openDeckWithResumePrompt(deck) {
-    if (deck === "wrong_book") {
-      const wrongCount = DATA.questions.filter((q) => isInWrongBook(q.id)).length;
-      if (wrongCount === 0) { showToast("🎉 目前错题本为空，没有待巩固错题！"); return; }
-    }
     const cur = state.prog.deckCursors && state.prog.deckCursors[deck];
-    const hasValidCur = cur && cur.qid && DATA.questions.some((q) => q.id === cur.qid) && (deck !== "wrong_book" || isInWrongBook(cur.qid));
+    const hasValidCur = cur && cur.qid && DATA.questions.some((q) => q.id === cur.qid);
     if (hasValidCur) {
-      openResumeModal(cur, () => startStudyFresh(deck), deck === "wrong_book" ? "重新整理错题本顺序（从第1题开始）" : "按当前筛选从头开始");
+      const nextRound = (cur.round || 1) + 1;
+      openResumeModal(cur, () => startStudyFresh(deck, null, true), `🔀 打乱题目顺序，开启第 ${nextRound} 轮`);
     } else {
-      startStudyFresh(deck);
+      startStudyFresh(deck, null, false);
     }
   }
 
@@ -394,20 +470,16 @@
     if (!snap || !snap.deck) { startStudyFresh("smart"); return; }
     state.studyDeck = snap.deck;
     state.studyTitle = snap.title || getDeckTitle(snap.deck);
-    state.studyWrongOnly = snap.deck === "wrong_book" ? true : Boolean(snap.onlyWrong);
-    if (snap.deck !== "wrong_book") {
-      if (snap.ch !== undefined) state.prog.chapterFilter = snap.ch;
-      state.prog.onlyA = Boolean(snap.onlyA);
-      state.prog.onlyWrong = Boolean(snap.onlyWrong);
-      if (snap.strategy) state.prog.strategy = snap.strategy;
-    }
+    state.studyRound = snap.round || (state.prog.deckRounds && state.prog.deckRounds[snap.deck]) || 1;
+    state.studyRoundComplete = false;
+    if (snap.ch !== undefined) state.prog.chapterFilter = snap.ch;
+    state.prog.onlyA = Boolean(snap.onlyA);
+    if (snap.strategy) state.prog.strategy = snap.strategy;
+
     const qById = new Map(DATA.questions.map((q) => [q.id, q]));
     let queue = [];
     if (Array.isArray(snap.queueIds) && snap.queueIds.length) {
       queue = snap.queueIds.map((id) => qById.get(id)).filter(Boolean);
-      if (snap.deck === "wrong_book" || snap.onlyWrong) {
-        queue = queue.filter((q) => isInWrongBook(q.id));
-      }
     }
     if (!queue.length) {
       queue = buildStudyQueue(snap.deck);
@@ -420,7 +492,7 @@
     saveProgress();
     switchView("study");
     if (queue.length) {
-      showToast(`🔖 已按上次进度继续：第 ${idx + 1}/${queue.length} 题`);
+      showToast(`🔖 已按上次进度继续：第${state.studyRound}轮 · 第 ${idx + 1}/${queue.length} 题`);
     }
   }
 
@@ -470,21 +542,25 @@
 
     const lastS = state.prog.lastStudy;
     const lastFc = state.prog.lastFlashcard;
+    const lastWb = state.prog.lastWrongBook;
+    const activeWrongCnt = st.qWrong;
     let resumeCardHtml = "";
     if (lastS && lastS.qid) {
       const ago = fmtAgo(lastS.updatedAt);
+      const rTxt = lastS.round ? `第${lastS.round}轮 · ` : "";
       resumeCardHtml = `
         <div class="resume-card">
           <div class="resume-info">
             <div class="resume-title">
-              <span>🔖 上次做到：${esc(lastS.title || getDeckTitle(lastS.deck))} · 第 ${(lastS.idx || 0) + 1}/${lastS.total || "?"} 题</span>
+              <span>🔖 上次做到：${esc(lastS.title || getDeckTitle(lastS.deck))} · ${rTxt}第 ${(lastS.idx || 0) + 1}/${lastS.total || "?"} 题</span>
               ${ago ? `<span class="badge badge-soft">${ago}</span>` : ""}
             </div>
             <div class="resume-sub">#${esc(lastS.qid)} · ${esc(lastS.chLabel || "")} · ${esc(lastS.qPreview || "")}</div>
           </div>
           <div class="resume-actions">
             <button class="btn btn-primary" id="btn-home-resume" type="button">▶ 按上次进度继续</button>
-            ${lastFc && lastFc.id ? `<button class="btn btn-soft" id="btn-home-resume-fc" type="button">🃏 继续翻卡 (#${esc(lastFc.id)})</button>` : ""}
+            ${activeWrongCnt > 0 && lastWb ? `<button class="btn btn-danger-soft" id="btn-home-resume-wb" type="button">📕 继续错题本 (${activeWrongCnt})</button>` : ""}
+            ${lastFc && lastFc.id ? `<button class="btn btn-soft" id="btn-home-resume-fc" type="button">🃏 继续翻卡</button>` : ""}
           </div>
         </div>
       `;
@@ -534,21 +610,24 @@
       <div class="filter-card">
         <select class="select-input" id="home-ch-select">${chOptions.join("")}</select>
         <label class="check-label"><input type="checkbox" id="home-only-a" ${state.prog.onlyA ? "checked" : ""} /> 仅★A级</label>
-        <label class="check-label"><input type="checkbox" id="home-only-wrong" ${state.prog.onlyWrong ? "checked" : ""} /> 仅错题</label>
+        <button class="btn btn-danger-soft" id="home-open-wb" type="button" style="padding:6px 12px;font-size:13px;">📕 错题本 (${st.qWrong})</button>
       </div>
 
       <div class="home-tip">
-        <span><strong>巩固规则：</strong>首次填空写错自动加入 <strong>📕 错题本</strong>，每道错题必须反复写对 <strong>至少 3 遍（0/3 → 3/3）</strong> 才会移出错题本并显示「✓ 已掌握」！</span>
+        <span><strong>双系统规则：</strong>普通刷题写错自动加入 <strong>📕 错题本</strong> 且须当场写对 1 遍才解锁下一题；在独立 <strong>📕 错题</strong> 系统中每题反复写对 <strong>满 3 遍</strong> 才会移出并显示「✓ 已掌握」。每轮顺序自动随机打乱！</span>
       </div>
     `;
 
     const resumeBtn = $("#btn-home-resume");
     if (resumeBtn) resumeBtn.onclick = () => resumeFromSnapshot(state.prog.lastStudy);
+    const resumeWbBtn = $("#btn-home-resume-wb");
+    if (resumeWbBtn) resumeWbBtn.onclick = () => resumeWrongBook();
     const resumeFcBtn = $("#btn-home-resume-fc");
     if (resumeFcBtn) resumeFcBtn.onclick = () => resumeFlashcardFromSaved(state.prog.lastFlashcard);
 
     $("#btn-smart-start").onclick = () => openDeckWithResumePrompt("smart");
-    $("#btn-hero-wrong").onclick = () => openDeckWithResumePrompt("wrong_book");
+    $("#btn-hero-wrong").onclick = () => { state.wbMode = "list"; switchView("wrongbook"); };
+    $("#home-open-wb").onclick = () => { state.wbMode = "list"; switchView("wrongbook"); };
     $$(".strategy-btn").forEach((b) => {
       b.onclick = () => {
         state.prog.strategy = b.dataset.strat;
@@ -570,10 +649,6 @@
       state.prog.onlyA = e.target.checked;
       saveProgress();
       renderHome();
-    };
-    $("#home-only-wrong").onchange = (e) => {
-      state.prog.onlyWrong = e.target.checked;
-      saveProgress();
     };
   }
 
@@ -827,78 +902,50 @@
     renderFlashcards();
   }
 
-  // ===== VIEW 3: STUDY / PRACTICE =====
-  function buildStudyQueue(deck) {
-    if (deck === "wrong_book") {
-      const wrongPool = DATA.questions.filter((q) => isInWrongBook(q.id));
-      wrongPool.sort((a, b) => {
-        const pa = (getWrongEntry(a.id)?.passCount || 0);
-        const pb = (getWrongEntry(b.id)?.passCount || 0);
-        if (pa !== pb) return pa - pb;
-        return (a.ch || 0) - (b.ch || 0);
-      });
-      return wrongPool;
-    }
-
+  // ===== VIEW 3: NORMAL STUDY / PRACTICE (SYSTEM 1) =====
+  // Every round shuffles randomly; wrong answer adds to independent Wrong Book & requires 1 correction right here before Next unlocks.
+  function buildStudyQueue(deck, prevIds = null) {
     const chVal = state.prog.chapterFilter;
     const onlyA = state.prog.onlyA;
-    const onlyW = state.studyWrongOnly || state.prog.onlyWrong;
 
-    let pool = DATA.questions.filter((q) => {
+    const pool = DATA.questions.filter((q) => {
       if (deck !== "smart" && q.type !== deck) return false;
       if (chVal !== "all" && String(q.ch) !== String(chVal)) return false;
       if (onlyA && q.level === "B") return false;
-      if (onlyW && !isInWrongBook(q.id)) return false;
       return true;
     });
 
     if (deck === "smart") {
-      // Smart prioritization based on strategy
       const strat = state.prog.strategy;
-      pool.sort((a, b) => {
-        const score = (q) => {
-          let s = 0;
-          const st = state.prog.qState[q.id];
-          if (isInWrongBook(q.id)) s += 100;
-          else if (!st) s += 50;
-          else if (st === "fuzzy") s += 30;
-          if (q.level === "A") s += 20;
-          if (strat === "second_half") {
-            if (q.ch >= 4) s += 45;
-            if (q.type === "fill" || q.type === "geo" || q.type === "fusion") s += 15;
-          } else if (strat === "high_risk") {
-            if (q.type === "fusion" || q.type === "geo" || q.type === "past") s += 45;
-            if (q.trap === "2026高危平替") s += 25;
-          } else {
-            if (q.type === "fill") s += 15;
-          }
-          return s;
-        };
-        return score(b) - score(a);
-      });
-    } else {
-      // Within specific deck: wrong first, then fuzzy, then unlearned, then mastered
-      pool.sort((a, b) => {
-        const ord = (q) => {
-          if (isInWrongBook(q.id)) return 0;
-          const st = state.prog.qState[q.id];
-          if (st === "fuzzy") return 1;
-          if (!st) return 2;
-          return 3;
-        };
-        return ord(a) - ord(b);
-      });
+      if (strat === "second_half") {
+        const hi = shuffleArray(pool.filter((q) => q.ch >= 4), prevIds);
+        const lo = shuffleArray(pool.filter((q) => q.ch < 4), prevIds);
+        return hi.concat(lo);
+      } else if (strat === "high_risk") {
+        const hi = shuffleArray(pool.filter((q) => q.type === "fusion" || q.type === "geo" || q.type === "past" || q.trap === "2026高危平替"), prevIds);
+        const lo = shuffleArray(pool.filter((q) => !(q.type === "fusion" || q.type === "geo" || q.type === "past" || q.trap === "2026高危平替")), prevIds);
+        return hi.concat(lo);
+      }
     }
-    return pool;
+    return shuffleArray(pool, prevIds);
   }
 
-  function startStudyFresh(deck, jumpToId = null) {
+  function startStudyFresh(deck, jumpToId = null, incrementRound = false) {
+    const prevCur = state.prog.deckCursors && state.prog.deckCursors[deck];
+    const prevIds = prevCur && Array.isArray(prevCur.queueIds) ? prevCur.queueIds : null;
+    if (!state.prog.deckRounds) state.prog.deckRounds = {};
+    const curRound = Number(state.prog.deckRounds[deck]) || 1;
+    const nextRound = incrementRound ? curRound + 1 : curRound;
+    state.prog.deckRounds[deck] = nextRound;
+
     state.studyDeck = deck;
-    state.studyWrongOnly = deck === "wrong_book" ? true : state.prog.onlyWrong;
     state.studyTitle = getDeckTitle(deck);
-    state.studyQueue = buildStudyQueue(deck);
+    state.studyRound = nextRound;
+    state.studyRoundComplete = false;
+    state.studyQueue = buildStudyQueue(deck, prevIds);
     state.studyIdx = 0;
     state.studyAnswered = {};
+
     if (jumpToId) {
       const idx = state.studyQueue.findIndex((q) => q.id === jumpToId);
       if (idx >= 0) state.studyIdx = idx;
@@ -910,37 +957,15 @@
         }
       }
     }
+    saveProgress();
     switchView("study");
+    if (incrementRound && state.studyQueue.length) {
+      showToast(`🔀 已打乱顺序，开启第 ${nextRound} 轮刷题！`);
+    }
   }
 
   function startStudy(deck, jumpToId = null) {
-    startStudyFresh(deck, jumpToId);
-  }
-
-  function renderWrongBookStrip(qid, ansState) {
-    const wb = getWrongEntry(qid);
-    const justGraduated = ansState && ansState.wbResult && ansState.wbResult.fromWrongBook && ansState.wbResult.mastered;
-    if (justGraduated) {
-      const pips = [1, 2, 3].map((n) => `<span class="wb-pip done">✓ 第${n}遍</span>`).join("");
-      return `
-        <div class="wb-strip graduated">
-          <span><strong>🎉 错题本已反复写对 3/3 遍！</strong>自动移出错题本，本题状态已升级为「✓ 已掌握」</span>
-          <span class="wb-pips">${pips}</span>
-        </div>`;
-    }
-    if (!wb) return "";
-    const req = wb.required || WRONG_REQUIRED_PASSES;
-    const pass = wb.passCount || 0;
-    const left = Math.max(0, req - pass);
-    const pips = Array.from({ length: req }, (_, i) => {
-      const done = i < pass;
-      return `<span class="wb-pip ${done ? "done" : ""}">${done ? "✓" : "○"} 第${i + 1}遍</span>`;
-    }).join("");
-    return `
-      <div class="wb-strip">
-        <span><strong>📕 错题本巩固中：</strong>写对满 ${req} 遍才显示「已掌握」（还需写对 <strong>${left}</strong> 遍）</span>
-        <span class="wb-pips">${pips}</span>
-      </div>`;
+    startStudyFresh(deck, jumpToId, false);
   }
 
   function renderPromptWithBlanks(qText, revealedBlanks, okFlags) {
@@ -959,18 +984,19 @@
     const queue = state.studyQueue;
     if (state.studyIdx >= queue.length) state.studyIdx = Math.max(0, queue.length - 1);
     const q = queue[state.studyIdx];
-    const wrongInPool = queue.filter((x) => isInWrongBook(x.id)).length;
-    const pct = queue.length ? Math.round(((state.studyIdx + 1) / queue.length) * 100) : 0;
+    const activeWrongTotal = getActiveWrongQuestions().length;
+    const pct = state.studyRoundComplete ? 100 : (queue.length ? Math.round(((state.studyIdx + 1) / queue.length) * 100) : 0);
 
-    if (q) saveStudyCheckpoint();
+    if (q && !state.studyRoundComplete) saveStudyCheckpoint();
 
     const headerHtml = `
       <div class="sub-header">
         <button class="mini-btn" id="study-back" type="button">← 试卷</button>
         <span class="sub-title">${esc(state.studyTitle)}</span>
-        <span class="badge badge-soft">${queue.length ? `${state.studyIdx + 1} / ${queue.length}` : "0 / 0"}</span>
+        <span class="badge badge-soft">第${state.studyRound}轮 · ${queue.length ? `${state.studyIdx + 1} / ${queue.length}` : "0 / 0"}</span>
         <span class="fc-spacer"></span>
-        ${state.studyDeck !== "wrong_book" ? `<button class="mini-btn ${state.studyWrongOnly ? "active" : ""}" id="study-wrong-toggle" type="button">错 ${wrongInPool}</button>` : `<span class="badge badge-danger">待巩固 ${wrongInPool}</span>`}
+        <button class="mini-btn" id="study-reshuffle" type="button" title="重新打乱顺序开始新一轮">🔀 换序</button>
+        <button class="mini-btn ${activeWrongTotal > 0 ? "active" : ""}" id="study-go-wb" type="button">📕 错题 ${activeWrongTotal}</button>
         <button class="mini-btn" id="study-prev" type="button">‹</button>
         <button class="mini-btn" id="study-next" type="button">›</button>
       </div>
@@ -980,20 +1006,43 @@
     if (!q) {
       $("#view-study").innerHTML = headerHtml + `
         <div class="empty-state" style="margin-top:14px;">
-          <p style="font-size:17px;font-weight:700;margin:0 0 8px;">${state.studyDeck === "wrong_book" ? "🎉 错题本已全部写满 3 遍通关！" : "当前筛选条件下暂无题目"}</p>
-          <p style="margin:0 0 14px;">${state.studyDeck === "wrong_book" ? "所有曾经做错的题均已升级为「✓ 已掌握」，去刷其他题或做一套模考吧！" : "可以取消“仅错题”或回首页放宽章节筛选。"}</p>
+          <p style="font-size:17px;font-weight:700;margin:0 0 8px;">当前筛选条件下暂无题目</p>
+          <p style="margin:0 0 14px;">可以回首页放宽章节或★A级筛选。</p>
           <button class="btn btn-primary" id="study-reset-filter" type="button">返回试卷页</button>
         </div>`;
       $("#study-back").onclick = () => switchView("home");
-      $("#study-reset-filter").onclick = () => { state.prog.onlyWrong = false; state.studyWrongOnly = false; saveProgress(); switchView("home"); };
+      $("#study-reset-filter").onclick = () => switchView("home");
       return;
     }
 
-    const wb = getWrongEntry(q.id);
+    if (state.studyRoundComplete) {
+      const doneInDeck = queue.filter((x) => state.prog.qState[x.id] === "ok" && !isInWrongBook(x.id)).length;
+      const wrongInDeck = queue.filter((x) => isInWrongBook(x.id)).length;
+      $("#view-study").innerHTML = headerHtml + `
+        <div class="empty-state" style="margin-top:14px;">
+          <p style="font-size:19px;font-weight:800;color:var(--primary-dark);margin:0 0 8px;">🎉 第 ${state.studyRound} 轮刷完啦！</p>
+          <p style="margin:0 0 14px;">本套共 ${queue.length} 题：已掌握 <strong>${doneInDeck}</strong> 题 · 错题本待攻克 <strong>${wrongInDeck}</strong> 题。</p>
+          <div class="action-row" style="justify-content:center;">
+            <button class="btn btn-primary" id="btn-next-round" type="button">🔀 打乱顺序，开启第 ${state.studyRound + 1} 轮</button>
+            ${activeWrongTotal > 0 ? `<button class="btn btn-danger-soft" id="btn-round-wb" type="button">📕 去错题本攻克 (${activeWrongTotal}题)</button>` : ""}
+            <button class="btn btn-soft" id="btn-round-home" type="button">← 返回试卷首页</button>
+          </div>
+        </div>`;
+      $("#study-back").onclick = () => switchView("home");
+      $("#study-go-wb").onclick = () => { state.wbMode = "list"; switchView("wrongbook"); };
+      $("#study-reshuffle").onclick = () => startStudyFresh(state.studyDeck, null, true);
+      $("#btn-next-round").onclick = () => startStudyFresh(state.studyDeck, null, true);
+      const wbBtn = $("#btn-round-wb");
+      if (wbBtn) wbBtn.onclick = () => { state.wbMode = "list"; switchView("wrongbook"); };
+      $("#btn-round-home").onclick = () => switchView("home");
+      return;
+    }
+
+    const inWb = isInWrongBook(q.id);
     const qst = state.prog.qState[q.id];
     const typeLabels = { fill: "核心填空", fusion: "选择变填空", geo: "地理条约", mcq: "分章单选", past: "真题/平替", cloze: "史料/论述" };
-    const stateBadge = wb
-      ? `<span class="badge badge-danger">📕 错题巩固 ${wb.passCount}/${wb.required || WRONG_REQUIRED_PASSES}</span>`
+    const stateBadge = inWb
+      ? `<span class="badge badge-danger">✕ 已入错题本</span>`
       : qst === "ok"
         ? `<span class="badge badge-ok">✓ 已掌握</span>`
         : qst === "fuzzy"
@@ -1003,7 +1052,17 @@
     const trapBadge = q.trap ? `<span class="badge badge-danger">${esc(q.trap)}</span>` : "";
 
     const ansState = state.studyAnswered[q.id] || {};
-    const wbStripHtml = renderWrongBookStrip(q.id, ansState);
+    const needCorrection = Boolean(ansState.needCorrection);
+    const correcting = Boolean(ansState.correcting);
+    const correctedOnce = Boolean(ansState.correctedOnce);
+
+    let correctionBannerHtml = "";
+    if (correcting) {
+      correctionBannerHtml = `<div class="correction-banner"><strong>✍️ 订正模式：</strong>本题已记录为错误并加入「📕 错题本」，请在本页亲手写对一遍即可解锁下一题！</div>`;
+    } else if (correctedOnce) {
+      correctionBannerHtml = `<div class="correction-banner done"><strong>✓ 当场订正通过！已解锁下一题</strong>（本题仍保留在独立「📕 错题」系统中，去那里反复写对满 3 遍才会放出错题本并标为掌握）</div>`;
+    }
+
     let interactiveHtml = "";
 
     if (q.type === "mcq") {
@@ -1022,23 +1081,24 @@
       }).join("");
       let fbHtml = "";
       if (ansState.submitted) {
-        const r = ansState.wbResult;
-        let msg = "";
-        let fbCls = ansState.ok ? "ok" : "bad";
         if (!ansState.ok) {
-          const curPass = wb ? wb.passCount : 0;
-          msg = `✕ 答错了，已自动加入错题本（目前巩固 ${curPass}/3 遍，需写对满 3 遍才标为已掌握）`;
-        } else if (r && r.fromWrongBook && !r.mastered) {
-          fbCls = "info";
-          msg = `✓ 错题巩固第 ${r.passCount}/${r.required} 遍正确！还需再做对 ${r.required - r.passCount} 遍才会标为「✓ 已掌握」`;
-        } else if (r && r.fromWrongBook && r.mastered) {
-          msg = "🎉 第 3/3 遍做对！已移出错题本并标为「✓ 已掌握」";
+          fbHtml = `
+            <div class="feedback-box bad"><strong>✕ 答错了！已记录为错误并加入「📕 错题本」</strong><br>请先重新选对正确答案订正一遍，再进入下一题。<br>${esc(q.explain)}</div>
+            <div class="action-row" style="margin-top:10px;">
+              <button class="btn btn-primary" id="btn-choice-correct" type="button">✍️ 重新选对以解锁下一题</button>
+              <button class="btn btn-locked" id="btn-after-next-locked" type="button">🔒 请先订正再下一题</button>
+            </div>`;
         } else {
-          msg = "✓ 回答正确！一次掌握";
-        }
-        fbHtml = `<div class="feedback-box ${fbCls}"><strong>${msg}</strong><br>${esc(q.explain)}</div>`;
-        if (wb) {
-          fbHtml += `<div class="action-row" style="margin-top:10px;"><button class="btn btn-primary" id="btn-choice-retry" type="button">↺ 马上重练第 ${wb.passCount + 1}/3 遍</button><button class="btn btn-soft" id="btn-after-next" type="button">下一题 →</button></div>`;
+          const okMsg = correctedOnce
+            ? "✓ 订正选对！已解锁下一题（请去「📕 错题」系统写满 3 遍出本）"
+            : inWb
+              ? "✓ 本页答对！已解锁下一题（本题仍在「📕 错题」中，需去错题本写满 3 遍出本）"
+              : "✓ 回答正确！一次过关，已标为「✓ 已掌握」";
+          fbHtml = `
+            <div class="feedback-box ok"><strong>${okMsg}</strong><br>${esc(q.explain)}</div>
+            <div class="action-row" style="margin-top:10px;">
+              <button class="btn btn-primary" id="btn-after-next" type="button">下一题 →</button>
+            </div>`;
         }
       }
       interactiveHtml = `<p class="q-prompt">${esc(q.q)}</p><div class="option-list">${optsHtml}</div>${fbHtml}`;
@@ -1057,23 +1117,24 @@
       }).join("");
       let fbHtml = "";
       if (ansState.submitted) {
-        const r = ansState.wbResult;
-        let msg = "";
-        let fbCls = ansState.ok ? "ok" : "bad";
         if (!ansState.ok) {
-          const curPass = wb ? wb.passCount : 0;
-          msg = `✕ 正确答案应填 ${nums[q.answerIndex]}，已自动加入错题本（目前 ${curPass}/3 遍）`;
-        } else if (r && r.fromWrongBook && !r.mastered) {
-          fbCls = "info";
-          msg = `✓ 错题巩固第 ${r.passCount}/${r.required} 遍秒杀！还需再做对 ${r.required - r.passCount} 遍才会标为「✓ 已掌握」`;
-        } else if (r && r.fromWrongBook && r.mastered) {
-          msg = "🎉 第 3/3 遍秒杀！已移出错题本并标为「✓ 已掌握」";
+          fbHtml = `
+            <div class="feedback-box bad"><strong>✕ 答错了（应选 ${nums[q.answerIndex]}）！已加入「📕 错题本」</strong><br>请先重新选对一遍订正，即可解锁下一题。<br>${esc(q.explain)}</div>
+            <div class="action-row" style="margin-top:10px;">
+              <button class="btn btn-primary" id="btn-choice-correct" type="button">✍️ 重新选对以解锁下一题</button>
+              <button class="btn btn-locked" id="btn-after-next-locked" type="button">🔒 请先订正再下一题</button>
+            </div>`;
         } else {
-          msg = "✓ 秒杀正确！一次掌握";
-        }
-        fbHtml = `<div class="feedback-box ${fbCls}"><strong>${msg}</strong><br>${esc(q.explain)}</div>`;
-        if (wb) {
-          fbHtml += `<div class="action-row" style="margin-top:10px;"><button class="btn btn-primary" id="btn-choice-retry" type="button">↺ 马上重练第 ${wb.passCount + 1}/3 遍</button><button class="btn btn-soft" id="btn-after-next" type="button">下一题 →</button></div>`;
+          const okMsg = correctedOnce
+            ? "✓ 订正选对！已解锁下一题（请去「📕 错题」系统写满 3 遍出本）"
+            : inWb
+              ? "✓ 本页秒杀！已解锁下一题（本题仍在「📕 错题」中，需去错题本写满 3 遍出本）"
+              : "✓ 秒杀正确！一次过关，已标为「✓ 已掌握」";
+          fbHtml = `
+            <div class="feedback-box ok"><strong>${okMsg}</strong><br>${esc(q.explain)}</div>
+            <div class="action-row" style="margin-top:10px;">
+              <button class="btn btn-primary" id="btn-after-next" type="button">下一题 →</button>
+            </div>`;
         }
       }
       interactiveHtml = `<p class="q-prompt">${esc(q.q)}</p><div class="option-list">${optsHtml}</div>${fbHtml}`;
@@ -1090,6 +1151,7 @@
         <div class="cloze-box">${htmlCloze}</div>
         <div class="action-row">
           <button class="btn btn-soft" id="btn-cloze-toggle" type="button">${revAll ? "🙈 全部遮住再背" : "👁 展开全部关键词"}</button>
+          <button class="btn btn-primary" id="btn-after-next" type="button">下一题 →</button>
         </div>
         ${q.note ? `<div class="feedback-box info" style="margin-top:10px;">💡 ${esc(q.note)}</div>` : ""}
       `;
@@ -1103,7 +1165,11 @@
 
       const inputsHtml = q.blanks.map((target, i) => {
         const cls = submitted ? (okFlags[i] ? "input-ok" : "input-bad") : "";
-        const hintPh = ansState.hint ? `首字提示：“${target[0]}” (${target.length}字)` : `第 ${i + 1} 空：输入精准名词后回车秒判`;
+        const hintPh = ansState.hint
+          ? `首字提示：“${target[0]}” (${target.length}字)`
+          : correcting
+            ? `第 ${i + 1} 空：请默写正确答案订正（回车提交）`
+            : `第 ${i + 1} 空：输入精准名词后回车秒判`;
         return `
           <div class="fill-row">
             <span class="fill-idx">第 ${i + 1} 空</span>
@@ -1114,48 +1180,35 @@
       let fbHtml = "";
       let actionHtml = "";
       if (submitted) {
-        const r = ansState.wbResult;
-        let fbCls = ansState.ok ? "ok" : "bad";
-        let fbTitle = "";
         if (!ansState.ok) {
-          const curPass = wb ? wb.passCount : 0;
-          fbTitle = ansState.isNewWrong
-            ? "✕ 首次填空有误，已自动加入错题本！需反复写对满 3 遍（目前 0/3）才会标为「已掌握」"
-            : `✕ 本次仍有误！本题继续留在错题本（目前巩固 ${curPass}/3 遍，还需再写对 ${3 - curPass} 遍）`;
-        } else if (r && r.fromWrongBook && !r.mastered) {
-          fbCls = "info";
-          fbTitle = `✓ 错题巩固第 ${r.passCount}/${r.required} 遍全对！还需再反复写对 ${r.required - r.passCount} 遍才会标为「✓ 已掌握」`;
-        } else if (r && r.fromWrongBook && r.mastered) {
-          fbTitle = "🎉 已反复写对满 3/3 遍！自动移出错题本，本题状态升级为「✓ 已掌握」";
-        } else {
-          fbTitle = "✓ 全对！一次过关，已标为「✓ 已掌握」";
-        }
-        fbHtml = `<div class="feedback-box ${fbCls}"><strong>${fbTitle}</strong><br>${esc(q.explain)}</div>`;
-
-        if (wb) {
-          const nextPass = wb.passCount + 1;
+          fbHtml = `<div class="feedback-box bad"><strong>✕ 写错了！已记录为错误并自动加入「📕 错题本」</strong><br>本页需亲手写对订正 1 遍才能解锁下一题；错题本中需另写对满 3 遍才会移出。<br>${esc(q.explain)}</div>`;
           actionHtml = `
-            <button class="btn btn-primary" id="btn-fill-retry" type="button">✍️ 遮住答案，${nextPass === 3 ? "冲刺最后第 3/3 遍" : `开始第 ${nextPass}/3 遍默写`}</button>
-            <button class="btn btn-soft" id="btn-after-next" type="button">下一题 →</button>
+            <button class="btn btn-primary" id="btn-fill-correct" type="button">✍️ 遮住答案，订正写对这一遍</button>
+            <button class="btn btn-locked" id="btn-after-next-locked" type="button">🔒 请先写对订正再下一题</button>
           `;
         } else {
+          const okMsg = correctedOnce
+            ? "✓ 订正写对！已解锁下一题（本题留在「📕 错题」中，去错题本写满 3 遍才标为掌握）"
+            : inWb
+              ? "✓ 本页写对！已解锁下一题（本题仍在「📕 错题」中，请去顶部「📕 错题」写满 3 遍出本）"
+              : "✓ 全对！一次过关，已标为「✓ 已掌握」";
+          fbHtml = `<div class="feedback-box ok"><strong>${okMsg}</strong><br>${esc(q.explain)}</div>`;
           actionHtml = `
             <button class="btn btn-primary" id="btn-after-next" type="button">下一题 →</button>
             <button class="btn btn-soft" id="btn-fill-retry" type="button">↺ 再默一遍</button>
           `;
         }
       } else if (revealed) {
-        const curPass = wb ? wb.passCount : 0;
-        fbHtml = `<div class="feedback-box info"><strong>参考答案：</strong>${esc(q.blanks.join("；"))}<br>已自动加入错题本（目前 ${curPass}/3 遍），请记住后点下方按钮遮住答案默写巩固！<br>${esc(q.explain)}</div>`;
+        fbHtml = `<div class="feedback-box info"><strong>参考答案：</strong>${esc(q.blanks.join("；"))}<br>已记录为错误并加入「📕 错题本」，请记住后点下方按钮遮住答案亲手写对一遍即可解锁下一题！<br>${esc(q.explain)}</div>`;
         actionHtml = `
-          <button class="btn btn-primary" id="btn-fill-retry" type="button">✍️ 遮住答案，开始第 ${curPass + 1}/3 遍默写</button>
-          <button class="btn btn-soft" id="btn-after-next" type="button">先看下一题 →</button>
+          <button class="btn btn-primary" id="btn-fill-correct" type="button">✍️ 遮住答案，订正写对这一遍</button>
+          <button class="btn btn-locked" id="btn-after-next-locked" type="button">🔒 请先写对订正再下一题</button>
         `;
       } else {
         actionHtml = `
-          <button class="btn btn-primary" id="btn-fill-submit" type="button">✓ 提交秒判${wb ? `（第 ${wb.passCount + 1}/3 遍）` : ""}</button>
+          <button class="btn btn-primary" id="btn-fill-submit" type="button">${correcting ? "✓ 提交订正（写对解锁下一题）" : "✓ 提交秒判"}</button>
           <button class="btn btn-amber" id="btn-fill-hint" type="button">💡 首字提示</button>
-          <button class="btn" id="btn-fill-reveal" type="button">👁 不会/看答案</button>
+          <button class="btn" id="btn-fill-reveal" type="button">${correcting ? "👁 再看一眼答案" : "👁 不会/看答案"}</button>
         `;
       }
 
@@ -1167,10 +1220,12 @@
       `;
     }
 
-    const okBtnLocked = Boolean(wb && q.type !== "cloze");
-    const okBtnLabel = okBtnLocked
-      ? `🔒 写对满3遍解锁 (${wb.passCount}/3)`
-      : (wb && q.type === "cloze" ? `✓ 默背通过 (${wb.passCount + 1}/3)` : "✓ 已掌握");
+    const okBtnLocked = Boolean(needCorrection || inWb);
+    const okBtnLabel = needCorrection
+      ? "🔒 请先订正写对"
+      : inWb
+        ? "🔒 去错题本写满3遍"
+        : "✓ 已掌握";
 
     $("#view-study").innerHTML = `
       ${headerHtml}
@@ -1183,13 +1238,13 @@
           ${stateBadge}
           <span class="fc-id">#${esc(q.id)}</span>
         </div>
-        ${wbStripHtml}
+        ${correctionBannerHtml}
         ${interactiveHtml}
         <div class="q-source">来源：${esc(q.source)}</div>
       </div>
 
       <div class="rating-bar">
-        <button class="rate-btn rate-forget" id="rate-wrong" type="button">✕ 没记住/入错题</button>
+        <button class="rate-btn rate-forget" id="rate-wrong" type="button">✕ 记错/入错题本</button>
         <button class="rate-btn rate-fuzzy" id="rate-fuzzy" type="button">△ 模糊</button>
         <button class="rate-btn ${okBtnLocked ? "rate-locked" : "rate-ok"}" id="rate-ok" type="button">${okBtnLabel}</button>
       </div>
@@ -1197,95 +1252,81 @@
 
     // Wire study navigation
     $("#study-back").onclick = () => switchView("home");
-    const wrongToggle = $("#study-wrong-toggle");
-    if (wrongToggle) {
-      wrongToggle.onclick = () => {
-        state.studyWrongOnly = !state.studyWrongOnly;
-        state.prog.onlyWrong = state.studyWrongOnly;
-        saveProgress();
-        state.studyQueue = buildStudyQueue(state.studyDeck);
-        state.studyIdx = 0;
-        renderStudy();
-      };
-    }
+    $("#study-go-wb").onclick = () => { state.wbMode = "list"; switchView("wrongbook"); };
+    $("#study-reshuffle").onclick = () => {
+      if (confirm("重新打乱本套题顺序并开启新一轮吗？")) {
+        startStudyFresh(state.studyDeck, null, true);
+      }
+    };
     const moveStudy = (delta) => {
-      if (!state.studyQueue.length) return;
-      if (state.studyDeck === "wrong_book" || state.studyWrongOnly) {
-        const curQ = state.studyQueue[state.studyIdx];
-        if (curQ && !isInWrongBook(curQ.id)) {
-          state.studyQueue.splice(state.studyIdx, 1);
-          if (!state.studyQueue.length) {
-            if (state.studyDeck === "wrong_book" && state.prog.deckCursors) {
-              delete state.prog.deckCursors.wrong_book;
-              if (state.prog.lastStudy && state.prog.lastStudy.deck === "wrong_book") {
-                state.prog.lastStudy = null;
-              }
-              saveProgress();
-            }
-            state.studyIdx = 0;
-            renderStudy();
-            return;
-          }
-          if (delta >= 0) {
-            state.studyIdx = state.studyIdx % state.studyQueue.length;
-          } else {
-            state.studyIdx = (state.studyIdx - 1 + state.studyQueue.length) % state.studyQueue.length;
-          }
-        } else {
-          state.studyIdx = (state.studyIdx + delta + state.studyQueue.length) % state.studyQueue.length;
-        }
-      } else {
-        state.studyIdx = (state.studyIdx + delta + state.studyQueue.length) % state.studyQueue.length;
+      if (!queue.length) return;
+      if (delta > 0 && needCorrection) {
+        showToast("✍️ 本题写错了，请先在本页亲手订正写对一遍，再进入下一题！");
+        return;
       }
-      const nextQ = state.studyQueue[state.studyIdx];
-      if (nextQ && isInWrongBook(nextQ.id)) {
-        delete state.studyAnswered[nextQ.id];
+      if (delta > 0 && state.studyIdx === queue.length - 1) {
+        state.studyRoundComplete = true;
+        renderStudy();
+        return;
       }
+      state.studyIdx = (state.studyIdx + delta + queue.length) % queue.length;
       renderStudy();
     };
     $("#study-prev").onclick = () => moveStudy(-1);
     $("#study-next").onclick = () => moveStudy(1);
+
     const afterNext = $("#btn-after-next");
-    if (afterNext) afterNext.onclick = () => moveStudy(1);
-    const choiceRetry = $("#btn-choice-retry");
-    if (choiceRetry) choiceRetry.onclick = () => { delete state.studyAnswered[q.id]; renderStudy(); };
+    if (afterNext) {
+      afterNext.onclick = () => moveStudy(1);
+      if (ansState.submitted && ansState.ok) afterNext.focus();
+    }
+    const lockedNext = $("#btn-after-next-locked");
+    if (lockedNext) {
+      lockedNext.onclick = () => showToast("✍️ 请先点「遮住答案，订正写对这一遍」写对后再进入下一题！");
+    }
+    const choiceCorrectBtn = $("#btn-choice-correct");
+    if (choiceCorrectBtn) {
+      choiceCorrectBtn.onclick = () => {
+        state.studyAnswered[q.id] = { needCorrection: true, correcting: true };
+        renderStudy();
+      };
+    }
 
     // Wire mastery bar
     $("#rate-wrong").onclick = () => {
       addToWrongBook(q.id);
       bumpToday();
-      showToast("📕 已加入错题本，需写对满 3 遍才能掌握");
-      moveStudy(1);
+      if (q.type === "fill" || q.type === "geo" || q.type === "past") {
+        state.studyAnswered[q.id] = { revealed: true, needCorrection: true };
+        showToast("📕 已加入错题本！请看答案后订正写对一遍再下一题");
+        renderStudy();
+      } else {
+        showToast("📕 已加入错题本，去顶部「📕 错题」写满 3 遍出本");
+        if (!needCorrection) moveStudy(1);
+      }
     };
     $("#rate-fuzzy").onclick = () => {
+      if (needCorrection) {
+        showToast("✍️ 请先在本页写对订正一遍，再进入下一题！");
+        return;
+      }
       if (isInWrongBook(q.id)) {
-        showToast("📕 本题已在错题本中，需反复写对满 3 遍才能移除");
+        showToast("📕 本题已在错题本中，请去顶部「📕 错题」写对满 3 遍出本");
         moveStudy(1);
         return;
       }
       state.prog.qState[q.id] = "fuzzy";
       bumpToday();
-      showToast("△ 已标为模糊，稍后复刷");
+      showToast("△ 已标为模糊");
       moveStudy(1);
     };
     $("#rate-ok").onclick = () => {
-      if (okBtnLocked) {
-        showToast(`🔒 错题本题目需亲自写对满 3 遍（当前 ${wb.passCount}/3）才会标为掌握！`);
-        const firstInp = $(".fill-input");
-        if (firstInp && !firstInp.readOnly) firstInp.focus();
+      if (needCorrection) {
+        showToast("✍️ 请先在本页写对订正一遍，再进入下一题！");
         return;
       }
-      if (wb && q.type === "cloze") {
-        const res = recordCorrectAttempt(q.id);
-        bumpToday();
-        if (res.mastered) {
-          showToast("🎉 背诵巩固满 3/3 遍，已标为掌握！");
-          checkQueueAllMastered();
-          moveStudy(1);
-        } else {
-          showToast(`✓ 巩固第 ${res.passCount}/${res.required} 遍，还差 ${res.required - res.passCount} 遍`);
-          renderStudy();
-        }
+      if (isInWrongBook(q.id)) {
+        showToast("🔒 本题在「📕 错题本」中，需去顶部「📕 错题」写对满 3 遍才能标为掌握！");
         return;
       }
       state.prog.qState[q.id] = "ok";
@@ -1301,20 +1342,25 @@
         btn.onclick = () => {
           const choice = btn.dataset.opt;
           const ok = choice === q.answer;
-          let wbResult = null;
-          if (ok) wbResult = recordCorrectAttempt(q.id);
-          else addToWrongBook(q.id);
-          state.studyAnswered[q.id] = { submitted: true, choice, ok, wbResult };
-          bumpToday();
-          if (wbResult && wbResult.mastered) checkQueueAllMastered();
-          renderStudy();
-          if (ok && wbResult && wbResult.mastered && state.prog.autoNext) {
-            setTimeout(() => {
-              if (state.view === "study" && state.studyQueue[state.studyIdx]?.id === q.id) {
-                state.studyIdx = (state.studyIdx + 1) % state.studyQueue.length;
-                renderStudy();
-              }
-            }, 650);
+          if (ok) {
+            if (!correcting && !isInWrongBook(q.id)) {
+              state.prog.qState[q.id] = "ok";
+              saveProgress();
+            }
+            state.studyAnswered[q.id] = { submitted: true, choice, ok: true, needCorrection: false, correcting: false, correctedOnce: correcting };
+            bumpToday();
+            if (!isInWrongBook(q.id)) checkQueueAllMastered();
+            renderStudy();
+            if (state.prog.autoNext && !correcting) {
+              setTimeout(() => {
+                if (state.view === "study" && state.studyQueue[state.studyIdx]?.id === q.id) moveStudy(1);
+              }, 650);
+            }
+          } else {
+            addToWrongBook(q.id);
+            state.studyAnswered[q.id] = { submitted: true, choice, ok: false, needCorrection: true, correcting: false };
+            bumpToday();
+            renderStudy();
           }
         };
       });
@@ -1323,20 +1369,25 @@
         btn.onclick = () => {
           const choice = Number(btn.dataset.fopt);
           const ok = choice === q.answerIndex;
-          let wbResult = null;
-          if (ok) wbResult = recordCorrectAttempt(q.id);
-          else addToWrongBook(q.id);
-          state.studyAnswered[q.id] = { submitted: true, choice, ok, wbResult };
-          bumpToday();
-          if (wbResult && wbResult.mastered) checkQueueAllMastered();
-          renderStudy();
-          if (ok && wbResult && wbResult.mastered && state.prog.autoNext) {
-            setTimeout(() => {
-              if (state.view === "study" && state.studyQueue[state.studyIdx]?.id === q.id) {
-                state.studyIdx = (state.studyIdx + 1) % state.studyQueue.length;
-                renderStudy();
-              }
-            }, 700);
+          if (ok) {
+            if (!correcting && !isInWrongBook(q.id)) {
+              state.prog.qState[q.id] = "ok";
+              saveProgress();
+            }
+            state.studyAnswered[q.id] = { submitted: true, choice, ok: true, needCorrection: false, correcting: false, correctedOnce: correcting };
+            bumpToday();
+            if (!isInWrongBook(q.id)) checkQueueAllMastered();
+            renderStudy();
+            if (state.prog.autoNext && !correcting) {
+              setTimeout(() => {
+                if (state.view === "study" && state.studyQueue[state.studyIdx]?.id === q.id) moveStudy(1);
+              }, 700);
+            }
+          } else {
+            addToWrongBook(q.id);
+            state.studyAnswered[q.id] = { submitted: true, choice, ok: false, needCorrection: true, correcting: false };
+            bumpToday();
+            renderStudy();
           }
         };
       });
@@ -1365,17 +1416,19 @@
         const vals = inputs.map((inp) => inp.value);
         const okFlags = q.blanks.map((t, i) => checkBlank(vals[i], t, q.aliases));
         const allOk = okFlags.every(Boolean);
-        let wbResult = null;
-        let isNewWrong = false;
         if (allOk) {
-          wbResult = recordCorrectAttempt(q.id);
+          if (!correcting && !isInWrongBook(q.id)) {
+            state.prog.qState[q.id] = "ok";
+            saveProgress();
+          }
+          state.studyAnswered[q.id] = { submitted: true, vals, okFlags, ok: true, needCorrection: false, correcting: false, correctedOnce: correcting };
+          bumpToday();
+          if (!isInWrongBook(q.id)) checkQueueAllMastered();
         } else {
-          const res = addToWrongBook(q.id);
-          isNewWrong = res.isNew;
+          addToWrongBook(q.id);
+          state.studyAnswered[q.id] = { submitted: true, vals, okFlags, ok: false, needCorrection: true, correcting: false };
+          bumpToday();
         }
-        state.studyAnswered[q.id] = { submitted: true, vals, okFlags, ok: allOk, wbResult, isNewWrong };
-        bumpToday();
-        if (wbResult && wbResult.mastered) checkQueueAllMastered();
         renderStudy();
       };
       inputs.forEach((inp, i) => {
@@ -1389,6 +1442,13 @@
       });
       const subBtn = $("#btn-fill-submit");
       if (subBtn) subBtn.onclick = doSubmit;
+      const correctBtn = $("#btn-fill-correct");
+      if (correctBtn) {
+        correctBtn.onclick = () => {
+          state.studyAnswered[q.id] = { needCorrection: true, correcting: true };
+          renderStudy();
+        };
+      }
       const retryBtn = $("#btn-fill-retry");
       if (retryBtn) retryBtn.onclick = () => { delete state.studyAnswered[q.id]; renderStudy(); };
       const hintBtn = $("#btn-fill-hint");
@@ -1401,8 +1461,576 @@
       if (revBtn) revBtn.onclick = () => {
         const vals = inputs.map((inp) => inp.value);
         addToWrongBook(q.id);
-        state.studyAnswered[q.id] = Object.assign({}, ansState, { vals, revealed: true });
+        state.studyAnswered[q.id] = { vals, revealed: true, needCorrection: true, correcting: false };
         renderStudy();
+      };
+    }
+  }
+
+  // ===== VIEW 4: INDEPENDENT WRONG-BOOK SYSTEM (SYSTEM 2) =====
+  // Completely separate system: every question here must be written right 3 times (0/3 -> 3/3) to be released & marked mastered.
+  // Every round automatically re-shuffles the remaining wrong questions into a brand-new order.
+  function renderWrongBookPips(passCount, required = WRONG_REQUIRED_PASSES) {
+    return Array.from({ length: required }, (_, i) => {
+      const done = i < passCount;
+      return `<span class="wb-pip ${done ? "done" : ""}">${done ? "✓" : "○"} 第${i + 1}遍</span>`;
+    }).join("");
+  }
+
+  function startWrongBookDrill(startQid = null, incrementRound = false) {
+    let pool = getActiveWrongQuestions();
+    if (!pool.length) {
+      state.wbMode = "list";
+      renderWrongBook();
+      showToast("🎉 错题本目前为空！");
+      return;
+    }
+    if (state.wbFilter === "0" || state.wbFilter === "1" || state.wbFilter === "2") {
+      const targetPass = Number(state.wbFilter);
+      const sub = pool.filter((q) => (getWrongEntry(q.id)?.passCount || 0) === targetPass);
+      if (sub.length) pool = sub;
+    }
+    const prevIds = state.prog.lastWrongBook && Array.isArray(state.prog.lastWrongBook.queueIds) ? state.prog.lastWrongBook.queueIds : null;
+    if (incrementRound) {
+      state.prog.wbRound = (Number(state.prog.wbRound) || 1) + 1;
+      saveProgress();
+    }
+    let shuffled = shuffleArray(pool, prevIds);
+    if (startQid) {
+      const target = shuffled.find((q) => q.id === startQid);
+      if (target) {
+        shuffled = [target, ...shuffled.filter((q) => q.id !== startQid)];
+      }
+    }
+    state.wbQueue = shuffled;
+    state.wbIdx = 0;
+    state.wbAnswered = {};
+    state.wbMode = "drill";
+    switchView("wrongbook");
+    if (incrementRound) {
+      showToast(`🔀 错题本已重新打乱顺序，开启第 ${state.prog.wbRound} 轮攻克！`);
+    }
+  }
+
+  function resumeWrongBook() {
+    const snap = state.prog.lastWrongBook;
+    const active = getActiveWrongQuestions();
+    if (!active.length) {
+      state.wbMode = "list";
+      switchView("wrongbook");
+      showToast("🎉 错题本已清空！");
+      return;
+    }
+    if (!snap || !Array.isArray(snap.queueIds) || !snap.queueIds.length) {
+      startWrongBookDrill(null, false);
+      return;
+    }
+    const qById = new Map(active.map((q) => [q.id, q]));
+    let queue = snap.queueIds.map((id) => qById.get(id)).filter(Boolean);
+    const inQ = new Set(queue.map((q) => q.id));
+    const extras = shuffleArray(active.filter((q) => !inQ.has(q.id)));
+    queue = queue.concat(extras);
+    if (!queue.length) {
+      startWrongBookDrill(null, false);
+      return;
+    }
+    let idx = queue.findIndex((q) => q.id === snap.qid);
+    if (idx < 0) idx = Math.min(snap.idx || 0, Math.max(0, queue.length - 1));
+    state.wbQueue = queue;
+    state.wbIdx = idx;
+    state.wbAnswered = {};
+    state.wbMode = "drill";
+    switchView("wrongbook");
+    showToast(`🔖 已恢复错题本进度：第 ${idx + 1}/${queue.length} 题`);
+  }
+
+  function renderWrongBook() {
+    if (state.wbMode === "drill") renderWrongBookDrill();
+    else renderWrongBookList();
+  }
+
+  function renderWrongBookList() {
+    const active = getActiveWrongQuestions();
+    const gradIds = Object.keys(state.prog.wrongGraduated || {});
+    const gradQuestions = gradIds
+      .map((id) => DATA.questions.find((q) => q.id === id))
+      .filter(Boolean)
+      .sort((a, b) => (state.prog.wrongGraduated[b.id]?.graduatedAt || 0) - (state.prog.wrongGraduated[a.id]?.graduatedAt || 0));
+
+    const c0 = active.filter((q) => (getWrongEntry(q.id)?.passCount || 0) === 0).length;
+    const c1 = active.filter((q) => (getWrongEntry(q.id)?.passCount || 0) === 1).length;
+    const c2 = active.filter((q) => (getWrongEntry(q.id)?.passCount || 0) === 2).length;
+    const lastWb = state.prog.lastWrongBook;
+    const canResumeWb = Boolean(active.length && lastWb && lastWb.qid && active.some((q) => q.id === lastWb.qid));
+
+    const filters = [
+      { id: "all", label: `全部待攻克 (${active.length})` },
+      { id: "0", label: `0/3 未开始 (${c0})` },
+      { id: "1", label: `1/3 差两遍 (${c1})` },
+      { id: "2", label: `2/3 差一遍 (${c2})` },
+      { id: "graduated", label: `✅ 已放出错题本 (${gradQuestions.length})` },
+    ];
+    const pillsHtml = filters.map((f) =>
+      `<button class="cat-pill ${state.wbFilter === f.id ? "active" : ""}" data-wbfilter="${f.id}" type="button">${esc(f.label)}</button>`
+    ).join("");
+
+    let listHtml = "";
+    if (state.wbFilter === "graduated") {
+      if (!gradQuestions.length) {
+        listHtml = `<div class="empty-state"><p style="font-weight:700;margin:0 0 6px;">还没有写满 3 遍移出的错题</p><p style="margin:0;">在错题本里把每道错题反复写对 3 遍，就会出现在这里并标记为「✓ 已掌握」！</p></div>`;
+      } else {
+        listHtml = `<div class="wb-list">${gradQuestions.map((q) => {
+          const ansPreview = q.blanks ? q.blanks.join("；") : (q.options ? (q.answer || `选项${q.answerIndex + 1}`) : "主观题骨架");
+          return `
+            <div class="wb-list-card graduated-card">
+              <div class="wb-list-top">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                  <span class="badge badge-ok">✓ 写满 3/3 遍已移出</span>
+                  <span class="badge badge-soft">${esc(q.chLabel)}</span>
+                </div>
+                <span class="fc-id">#${esc(q.id)}</span>
+              </div>
+              <div class="wb-list-q">${esc(q.q)}</div>
+              <div class="wb-list-meta">
+                <span style="color:var(--ok);font-weight:600;">答：${esc(ansPreview)}</span>
+                <span class="wb-pips">${renderWrongBookPips(3, 3)}</span>
+              </div>
+            </div>`;
+        }).join("")}</div>`;
+      }
+    } else {
+      const shown = state.wbFilter === "all"
+        ? active
+        : active.filter((q) => (getWrongEntry(q.id)?.passCount || 0) === Number(state.wbFilter));
+      if (!shown.length) {
+        listHtml = `
+          <div class="empty-state">
+            <p style="font-size:17px;font-weight:700;color:var(--ok);margin:0 0 8px;">${active.length === 0 ? "🎉 太棒了！当前错题本为空" : "当前进度分类下暂无错题"}</p>
+            <p style="margin:0 0 14px;">${active.length === 0 ? "在「📝 刷题」中遇到写错的填空题会自动收录到这里，每题写对满 3 遍即可移出。" : "切换上方筛选查看其他待攻克错题。"}</p>
+            <button class="btn btn-primary" id="wb-go-study" type="button">去刷题 →</button>
+          </div>`;
+      } else {
+        listHtml = `<div class="wb-list">${shown.map((q) => {
+          const wb = getWrongEntry(q.id);
+          const pass = wb ? wb.passCount : 0;
+          const req = (wb && wb.required) || WRONG_REQUIRED_PASSES;
+          return `
+            <button class="wb-list-card" data-wbqid="${q.id}" type="button">
+              <div class="wb-list-top">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                  <span class="badge badge-danger">待巩固 ${pass}/${req}</span>
+                  <span class="badge badge-soft">${esc(q.chLabel)}</span>
+                  <span class="fc-id">#${esc(q.id)}</span>
+                </div>
+                <span class="wb-pips">${renderWrongBookPips(pass, req)}</span>
+              </div>
+              <div class="wb-list-q">${esc(q.q)}</div>
+              <div class="wb-list-meta">
+                <span>累计错 ${(wb && wb.wrongCount) || 1} 次 · 还需写对 ${req - pass} 遍放出错题本</span>
+                <span style="color:var(--danger);font-weight:700;">开始攻克 →</span>
+              </div>
+            </button>`;
+        }).join("")}</div>`;
+      }
+    }
+
+    $("#view-wrongbook").innerHTML = `
+      <div class="wb-hero-card">
+        <div class="wb-hero-top">
+          <div>
+            <div class="wb-hero-title">📕 独立错题本攻克系统</div>
+            <div class="wb-hero-sub">与普通刷题独立 · 每题须在此反复写对 <strong>3 遍</strong> 才能放出错题本并显示「✓ 已掌握」 · 每轮随机打乱顺序</div>
+          </div>
+          <span class="hero-pill">第 ${state.prog.wbRound || 1} 轮</span>
+        </div>
+        <div class="wb-hero-stats">
+          <div style="font-size:13px;opacity:0.95;">待攻克 <strong>${active.length}</strong> 题 · 已写满 3 遍移出 <strong>${gradQuestions.length}</strong> 题</div>
+          <div class="wb-hero-actions">
+            ${canResumeWb ? `<button class="wb-hero-cta" id="btn-wb-resume" type="button">▶ 按上次错题进度继续</button>` : ""}
+            ${active.length > 0 ? `<button class="wb-hero-cta ${canResumeWb ? "secondary" : ""}" id="btn-wb-start-shuffled" type="button">🔀 ${canResumeWb ? "打乱顺序重开一轮" : "随机打乱开始攻克"}</button>` : ""}
+          </div>
+        </div>
+      </div>
+
+      <div class="pill-strip">${pillsHtml}</div>
+      ${listHtml}
+    `;
+
+    const resBtn = $("#btn-wb-resume");
+    if (resBtn) resBtn.onclick = () => resumeWrongBook();
+    const startBtn = $("#btn-wb-start-shuffled");
+    if (startBtn) startBtn.onclick = () => startWrongBookDrill(null, canResumeWb);
+    const goStudy = $("#wb-go-study");
+    if (goStudy) goStudy.onclick = () => switchView("home");
+
+    $$("[data-wbfilter]").forEach((b) => {
+      b.onclick = () => {
+        state.wbFilter = b.dataset.wbfilter;
+        renderWrongBookList();
+      };
+    });
+    $$(".wb-list-card[data-wbqid]").forEach((b) => {
+      b.onclick = () => startWrongBookDrill(b.dataset.wbqid, false);
+    });
+  }
+
+  function renderWrongBookDrill() {
+    const queue = state.wbQueue;
+    if (state.wbIdx >= queue.length) state.wbIdx = Math.max(0, queue.length - 1);
+    const q = queue[state.wbIdx];
+    const activeRemain = getActiveWrongQuestions().length;
+    const pct = queue.length ? Math.round(((state.wbIdx + 1) / queue.length) * 100) : 0;
+
+    if (q) saveWrongBookCheckpoint();
+
+    const headerHtml = `
+      <div class="wb-drill-header">
+        <button class="mini-btn" id="wb-back-list" type="button">← 错题本</button>
+        <span class="sub-title">📕 错题本攻克 · 第${state.prog.wbRound || 1}轮</span>
+        <span class="badge badge-danger">${queue.length ? `${state.wbIdx + 1} / ${queue.length}` : "0 / 0"}</span>
+        <span class="fc-spacer"></span>
+        <button class="mini-btn" id="wb-reshuffle" type="button" title="立刻重新打乱错题顺序">🔀 换序</button>
+        <button class="mini-btn" id="wb-prev" type="button">‹</button>
+        <button class="mini-btn" id="wb-next" type="button">›</button>
+      </div>
+      <div class="thin-bar"><div class="thin-bar-fill" style="width:${pct}%;background:var(--danger);"></div></div>
+    `;
+
+    if (!q) {
+      $("#view-wrongbook").innerHTML = headerHtml + `
+        <div class="empty-state" style="margin-top:14px;">
+          <p style="font-size:19px;font-weight:800;color:var(--ok);margin:0 0 8px;">🎉 错题本已全部写满 3 遍清空通关！</p>
+          <p style="margin:0 0 14px;">所有错题均已正式移出错题本并升级为「✓ 已掌握」，快回首页看你的绿标进度吧！</p>
+          <div class="action-row" style="justify-content:center;">
+            <button class="btn btn-primary" id="wb-done-list" type="button">查看已移出成就</button>
+            <button class="btn btn-soft" id="wb-done-home" type="button">返回试卷首页</button>
+          </div>
+        </div>`;
+      $("#wb-back-list").onclick = () => { state.wbMode = "list"; renderWrongBook(); };
+      $("#wb-done-list").onclick = () => { state.wbFilter = "graduated"; state.wbMode = "list"; renderWrongBook(); };
+      $("#wb-done-home").onclick = () => switchView("home");
+      return;
+    }
+
+    const wb = getWrongEntry(q.id);
+    const ansState = state.wbAnswered[q.id] || {};
+    const justReleased = Boolean(ansState.wbResult && ansState.wbResult.released);
+    const curPass = justReleased ? WRONG_REQUIRED_PASSES : (wb ? wb.passCount : 0);
+    const req = (wb && wb.required) || WRONG_REQUIRED_PASSES;
+    const left = Math.max(0, req - curPass);
+
+    const stripHtml = justReleased
+      ? `<div class="wb-strip graduated">
+           <span><strong>🎉 写满 3/3 遍！正式放出错题本</strong>，本题状态已升级为「✓ 已掌握」</span>
+           <span class="wb-pips">${renderWrongBookPips(3, 3)}</span>
+         </div>`
+      : `<div class="wb-strip">
+           <span><strong>📕 错题出本进度：</strong>还需写对 <strong>${left}</strong> 遍才能放出错题本（共需 ${req} 遍）</span>
+           <span class="wb-pips">${renderWrongBookPips(curPass, req)}</span>
+         </div>`;
+
+    const typeLabels = { fill: "核心填空", fusion: "选择变填空", geo: "地理条约", mcq: "分章单选", past: "真题/平替", cloze: "史料/论述" };
+    let interactiveHtml = "";
+
+    if (q.type === "mcq") {
+      const letters = ["A", "B", "C", "D"];
+      const optsHtml = q.options.map((opt, idx) => {
+        const L = letters[idx];
+        let cls = "";
+        if (ansState.submitted) {
+          if (L === q.answer && ansState.choice === L) cls = "correct";
+          else if (L === q.answer) cls = "correct-reveal";
+          else if (ansState.choice === L) cls = "wrong";
+        }
+        return `<button class="opt-btn ${cls}" data-wbopt="${L}" type="button" ${ansState.submitted ? "disabled" : ""}>
+          <span class="opt-key">${L}</span><span>${esc(opt)}</span>
+        </button>`;
+      }).join("");
+      let fbHtml = "";
+      if (ansState.submitted) {
+        const fbCls = justReleased ? "ok" : (ansState.ok ? "info" : "bad");
+        const fbTitle = justReleased
+          ? "🎉 第 3/3 遍答对！正式放出错题本并标为「✓ 已掌握」"
+          : ansState.ok
+            ? `✓ 第 ${curPass}/${req} 遍答对！还需再对 ${left} 遍即可放出错题本`
+            : `✕ 又选错了！进度保持 ${curPass}/${req} 遍，请记住解析再练`;
+        fbHtml = `
+          <div class="feedback-box ${fbCls}"><strong>${fbTitle}</strong><br>${esc(q.explain)}</div>
+          <div class="action-row" style="margin-top:10px;">
+            <button class="btn btn-primary" id="btn-wb-next-item" type="button">${activeRemain > 0 ? "下一道错题 →" : "完成本轮 ✓"}</button>
+            ${!justReleased ? `<button class="btn btn-soft" id="btn-wb-retry" type="button">↺ 马上重练第 ${curPass + 1}/${req} 遍</button>` : ""}
+          </div>`;
+      }
+      interactiveHtml = `<p class="q-prompt">${esc(q.q)}</p><div class="option-list">${optsHtml}</div>${fbHtml}`;
+    } else if (q.type === "fusion") {
+      const nums = ["①", "②", "③", "④", "⑤"];
+      const optsHtml = q.options.map((opt, idx) => {
+        let cls = "";
+        if (ansState.submitted) {
+          if (idx === q.answerIndex && ansState.choice === idx) cls = "correct";
+          else if (idx === q.answerIndex) cls = "correct-reveal";
+          else if (ansState.choice === idx) cls = "wrong";
+        }
+        return `<button class="opt-btn ${cls}" data-wbfopt="${idx}" type="button" ${ansState.submitted ? "disabled" : ""}>
+          <span class="opt-key">${nums[idx]}</span><span>${esc(opt.replace(/^[①②③④⑤]\s*/, ""))}</span>
+        </button>`;
+      }).join("");
+      let fbHtml = "";
+      if (ansState.submitted) {
+        const fbCls = justReleased ? "ok" : (ansState.ok ? "info" : "bad");
+        const fbTitle = justReleased
+          ? "🎉 第 3/3 遍秒杀！正式放出错题本并标为「✓ 已掌握」"
+          : ansState.ok
+            ? `✓ 第 ${curPass}/${req} 遍答对！还需再对 ${left} 遍放出错题本`
+            : `✕ 答错了（应选 ${nums[q.answerIndex]}），进度保持 ${curPass}/${req} 遍`;
+        fbHtml = `
+          <div class="feedback-box ${fbCls}"><strong>${fbTitle}</strong><br>${esc(q.explain)}</div>
+          <div class="action-row" style="margin-top:10px;">
+            <button class="btn btn-primary" id="btn-wb-next-item" type="button">${activeRemain > 0 ? "下一道错题 →" : "完成本轮 ✓"}</button>
+            ${!justReleased ? `<button class="btn btn-soft" id="btn-wb-retry" type="button">↺ 马上重练第 ${curPass + 1}/${req} 遍</button>` : ""}
+          </div>`;
+      }
+      interactiveHtml = `<p class="q-prompt">${esc(q.q)}</p><div class="option-list">${optsHtml}</div>${fbHtml}`;
+    } else if (q.type === "cloze") {
+      const revAll = Boolean(ansState.revealAll);
+      let bIdx = 0;
+      const htmlCloze = esc(q.clozeText).replace(/【([^】]+)】/g, (_, inner) => {
+        const i = bIdx++;
+        const isRev = revAll || (ansState.revealedSet && ansState.revealedSet[i]);
+        return `<span class="cloze-blank ${isRev ? "revealed" : ""}" data-wbcblank="${i}">${inner}</span>`;
+      });
+      interactiveHtml = `
+        <p class="q-prompt">${esc(q.q)}</p>
+        <div class="cloze-box">${htmlCloze}</div>
+        <div class="action-row">
+          <button class="btn btn-soft" id="btn-wb-cloze-toggle" type="button">${revAll ? "🙈 全部遮住再背" : "👁 展开全部关键词"}</button>
+          ${!justReleased ? `<button class="btn btn-primary" id="btn-wb-cloze-pass" type="button">✓ 本遍背熟通过（记第 ${curPass + 1}/${req} 遍）</button>` : `<button class="btn btn-primary" id="btn-wb-next-item" type="button">下一道错题 →</button>`}
+        </div>
+        ${q.note ? `<div class="feedback-box info" style="margin-top:10px;">💡 ${esc(q.note)}</div>` : ""}
+      `;
+    } else {
+      // Fill-in-the-blank inside independent Wrong Book
+      const submitted = Boolean(ansState.submitted);
+      const revealed = Boolean(ansState.revealed);
+      const vals = ansState.vals || q.blanks.map(() => "");
+      const okFlags = ansState.okFlags || [];
+      const promptHtml = renderPromptWithBlanks(q.q, (submitted || revealed) ? q.blanks : null, submitted ? okFlags : null);
+
+      const inputsHtml = q.blanks.map((target, i) => {
+        const cls = submitted ? (okFlags[i] ? "input-ok" : "input-bad") : "";
+        const hintPh = ansState.hint ? `首字提示：“${target[0]}” (${target.length}字)` : `第 ${i + 1} 空：错题本第 ${curPass + 1}/${req} 遍默写（回车提交）`;
+        return `
+          <div class="fill-row">
+            <span class="fill-idx">第 ${i + 1} 空</span>
+            <input type="text" class="text-input wb-fill-input ${cls}" data-wbbidx="${i}" value="${esc(vals[i] || "")}" placeholder="${esc(hintPh)}" ${(submitted || revealed) ? "readonly" : ""} autocomplete="off" />
+          </div>`;
+      }).join("");
+
+      let fbHtml = "";
+      let actionHtml = "";
+      if (submitted) {
+        if (justReleased) {
+          fbHtml = `<div class="feedback-box ok"><strong>🎉 写满 3/3 遍！已正式放出错题本，状态升级为「✓ 已掌握」</strong><br>${esc(q.explain)}</div>`;
+          actionHtml = `<button class="btn btn-primary" id="btn-wb-next-item" type="button">${activeRemain > 0 ? "下一道错题 →" : "全部清空 ✓"}</button>`;
+        } else if (ansState.ok) {
+          fbHtml = `<div class="feedback-box info"><strong>✓ 第 ${curPass}/${req} 遍写对！</strong>还需再写对 <strong>${left}</strong> 遍才能放出错题本。<br>${esc(q.explain)}</div>`;
+          actionHtml = `
+            <button class="btn btn-primary" id="btn-wb-next-item" type="button">下一道错题（轮换打乱巩固）→</button>
+            <button class="btn btn-soft" id="btn-wb-retry" type="button">✍️ 遮住答案，立刻再写第 ${curPass + 1}/${req} 遍</button>
+          `;
+        } else {
+          fbHtml = `<div class="feedback-box bad"><strong>✕ 写错了！进度仍为 ${curPass}/${req} 遍</strong>，请看清答案后再默写。<br>${esc(q.explain)}</div>`;
+          actionHtml = `
+            <button class="btn btn-primary" id="btn-wb-retry" type="button">✍️ 遮住答案，重写第 ${curPass + 1}/${req} 遍</button>
+            <button class="btn btn-soft" id="btn-wb-next-item" type="button">下一道错题 →</button>
+          `;
+        }
+      } else if (revealed) {
+        fbHtml = `<div class="feedback-box info"><strong>参考答案：</strong>${esc(q.blanks.join("；"))}<br>${esc(q.explain)}</div>`;
+        actionHtml = `
+          <button class="btn btn-primary" id="btn-wb-retry" type="button">✍️ 遮住答案，默写第 ${curPass + 1}/${req} 遍</button>
+          <button class="btn btn-soft" id="btn-wb-next-item" type="button">下一道错题 →</button>
+        `;
+      } else {
+        actionHtml = `
+          <button class="btn btn-primary" id="btn-wb-submit" type="button">✓ 提交检验（第 ${curPass + 1}/${req} 遍）</button>
+          <button class="btn btn-amber" id="btn-wb-hint" type="button">💡 首字提示</button>
+          <button class="btn" id="btn-wb-reveal" type="button">👁 看答案</button>
+        `;
+      }
+
+      interactiveHtml = `
+        <p class="q-prompt">${promptHtml}</p>
+        <div class="fill-inputs">${inputsHtml}</div>
+        <div class="action-row">${actionHtml}</div>
+        ${fbHtml}
+      `;
+    }
+
+    $("#view-wrongbook").innerHTML = `
+      ${headerHtml}
+      <div class="q-card wb-drill-card ${justReleased ? "graduated" : ""}">
+        <div class="q-tags">
+          <span class="badge badge-danger">📕 错题本</span>
+          <span class="badge badge-primary">${typeLabels[q.type]}</span>
+          <span class="badge badge-soft">${esc(q.chLabel)}</span>
+          <span class="fc-id">#${esc(q.id)}</span>
+        </div>
+        ${stripHtml}
+        ${interactiveHtml}
+        <div class="q-source">来源：${esc(q.source)}</div>
+      </div>
+    `;
+
+    // Wire Wrong-Book drill navigation
+    $("#wb-back-list").onclick = () => { state.wbMode = "list"; renderWrongBook(); };
+    $("#wb-reshuffle").onclick = () => startWrongBookDrill(null, true);
+
+    const moveWb = (delta) => {
+      if (!state.wbQueue.length) return;
+      const curQ = state.wbQueue[state.wbIdx];
+      const wasReleased = curQ && !isInWrongBook(curQ.id);
+      if (wasReleased) {
+        state.wbQueue.splice(state.wbIdx, 1);
+      }
+
+      const remainingActive = getActiveWrongQuestions();
+      if (!remainingActive.length) {
+        state.wbQueue = [];
+        state.wbIdx = 0;
+        state.prog.lastWrongBook = null;
+        saveProgress();
+        renderWrongBookDrill();
+        return;
+      }
+
+      if (delta > 0 && (state.wbQueue.length === 0 || (!wasReleased && state.wbIdx === state.wbQueue.length - 1) || (wasReleased && state.wbIdx >= state.wbQueue.length))) {
+        const prevIds = [curQ ? curQ.id : "", ...state.wbQueue.map((x) => x.id)].filter(Boolean);
+        state.prog.wbRound = (Number(state.prog.wbRound) || 1) + 1;
+        state.wbQueue = shuffleArray(remainingActive, prevIds);
+        state.wbIdx = 0;
+        state.wbAnswered = {};
+        saveProgress();
+        showToast(`🔀 本轮错题结束！已重新打乱顺序，进入第 ${state.prog.wbRound} 轮（余 ${remainingActive.length} 题）`);
+        renderWrongBookDrill();
+        return;
+      }
+
+      if (!state.wbQueue.length) {
+        state.wbQueue = shuffleArray(remainingActive);
+        state.wbIdx = 0;
+      } else if (wasReleased) {
+        if (delta >= 0) state.wbIdx = state.wbIdx % state.wbQueue.length;
+        else state.wbIdx = (state.wbIdx - 1 + state.wbQueue.length) % state.wbQueue.length;
+      } else {
+        state.wbIdx = (state.wbIdx + delta + state.wbQueue.length) % state.wbQueue.length;
+      }
+
+      const nextQ = state.wbQueue[state.wbIdx];
+      if (nextQ && isInWrongBook(nextQ.id)) {
+        delete state.wbAnswered[nextQ.id];
+      }
+      renderWrongBookDrill();
+    };
+
+    $("#wb-prev").onclick = () => moveWb(-1);
+    $("#wb-next").onclick = () => moveWb(1);
+    const nextItemBtn = $("#btn-wb-next-item");
+    if (nextItemBtn) {
+      nextItemBtn.onclick = () => moveWb(1);
+      if (ansState.submitted && ansState.ok) nextItemBtn.focus();
+    }
+    const wbRetryBtn = $("#btn-wb-retry");
+    if (wbRetryBtn) wbRetryBtn.onclick = () => { delete state.wbAnswered[q.id]; renderWrongBookDrill(); };
+
+    // Wire Wrong-Book question interactions
+    if (q.type === "mcq") {
+      $$(".opt-btn[data-wbopt]").forEach((btn) => {
+        btn.onclick = () => {
+          const choice = btn.dataset.wbopt;
+          const ok = choice === q.answer;
+          let wbResult = null;
+          if (ok) wbResult = recordWrongBookPass(q.id);
+          else addToWrongBook(q.id);
+          state.wbAnswered[q.id] = { submitted: true, choice, ok, wbResult };
+          bumpToday();
+          renderWrongBookDrill();
+        };
+      });
+    } else if (q.type === "fusion") {
+      $$(".opt-btn[data-wbfopt]").forEach((btn) => {
+        btn.onclick = () => {
+          const choice = Number(btn.dataset.wbfopt);
+          const ok = choice === q.answerIndex;
+          let wbResult = null;
+          if (ok) wbResult = recordWrongBookPass(q.id);
+          else addToWrongBook(q.id);
+          state.wbAnswered[q.id] = { submitted: true, choice, ok, wbResult };
+          bumpToday();
+          renderWrongBookDrill();
+        };
+      });
+    } else if (q.type === "cloze") {
+      $$(".cloze-blank[data-wbcblank]").forEach((el) => {
+        el.onclick = () => {
+          const cur = state.wbAnswered[q.id] || { revealedSet: {} };
+          cur.revealedSet = cur.revealedSet || {};
+          cur.revealedSet[el.dataset.wbcblank] = !cur.revealedSet[el.dataset.wbcblank];
+          state.wbAnswered[q.id] = cur;
+          el.classList.toggle("revealed", cur.revealedSet[el.dataset.wbcblank]);
+        };
+      });
+      const ct = $("#btn-wb-cloze-toggle");
+      if (ct) ct.onclick = () => {
+        const cur = state.wbAnswered[q.id] || {};
+        cur.revealAll = !cur.revealAll;
+        cur.revealedSet = {};
+        state.wbAnswered[q.id] = cur;
+        renderWrongBookDrill();
+      };
+      const cp = $("#btn-wb-cloze-pass");
+      if (cp) cp.onclick = () => {
+        const wbResult = recordWrongBookPass(q.id);
+        state.wbAnswered[q.id] = { submitted: true, ok: true, wbResult };
+        bumpToday();
+        renderWrongBookDrill();
+      };
+    } else {
+      const inputs = $$(".wb-fill-input");
+      if (!ansState.submitted && !ansState.revealed && inputs[0]) inputs[0].focus();
+      const doWbSubmit = () => {
+        const vals = inputs.map((inp) => inp.value);
+        const okFlags = q.blanks.map((t, i) => checkBlank(vals[i], t, q.aliases));
+        const allOk = okFlags.every(Boolean);
+        let wbResult = null;
+        if (allOk) wbResult = recordWrongBookPass(q.id);
+        else addToWrongBook(q.id);
+        state.wbAnswered[q.id] = { submitted: true, vals, okFlags, ok: allOk, wbResult };
+        bumpToday();
+        renderWrongBookDrill();
+      };
+      inputs.forEach((inp, i) => {
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            if (i + 1 < inputs.length) inputs[i + 1].focus();
+            else doWbSubmit();
+          }
+        });
+      });
+      const sb = $("#btn-wb-submit");
+      if (sb) sb.onclick = doWbSubmit;
+      const hb = $("#btn-wb-hint");
+      if (hb) hb.onclick = () => {
+        const vals = inputs.map((inp) => inp.value);
+        state.wbAnswered[q.id] = Object.assign({}, ansState, { vals, hint: true });
+        renderWrongBookDrill();
+      };
+      const rb = $("#btn-wb-reveal");
+      if (rb) rb.onclick = () => {
+        const vals = inputs.map((inp) => inp.value);
+        state.wbAnswered[q.id] = { vals, revealed: true };
+        renderWrongBookDrill();
       };
     }
   }
@@ -1827,6 +2455,9 @@
       state.prog = defaultProgress();
       state.studyAnswered = {};
       state.studyQueue = [];
+      state.wbQueue = [];
+      state.wbAnswered = {};
+      state.wbMode = "list";
       state.fcPendingResume = null;
       saveProgress();
       closeModal("modal-settings");
@@ -1864,6 +2495,7 @@
       state.fcPendingResume = Object.assign({}, state.prog.lastFlashcard);
     }
 
+    updateNavWrongBadge();
     renderHome();
   }
 
