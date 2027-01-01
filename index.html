@@ -30,6 +30,7 @@
         <button class="nav-tab active" data-view="home" type="button">📋 试卷</button>
         <button class="nav-tab" data-view="flashcards" type="button">🃏 翻卡</button>
         <button class="nav-tab" data-view="study" type="button">📝 刷题</button>
+        <button class="nav-tab" data-view="wrongbook" type="button">📕 错题<span class="nav-badge hidden" id="nav-wb-badge">0</span></button>
         <button class="nav-tab" data-view="mock" type="button">🎯 模考</button>
       </nav>
 
@@ -51,7 +52,10 @@
       <!-- VIEW 3: PRACTICE / STUDY -->
       <section class="view" id="view-study"></section>
 
-      <!-- VIEW 4: TIMED MOCK EXAM -->
+      <!-- VIEW 4: INDEPENDENT WRONG BOOK SYSTEM -->
+      <section class="view" id="view-wrongbook"></section>
+
+      <!-- VIEW 5: TIMED MOCK EXAM -->
       <section class="view" id="view-mock"></section>
     </main>
   </div>
@@ -117,7 +121,7 @@
         </label>
         <div class="info-banner">
           <strong>考务备忘：</strong>2027年1月6日（周三）08:00–10:00 · 教二109 · 闭卷 2 小时（开考前须交课程论文纸质打印件）。30空填空全从马工程上册各章平均出题，去年原题不复考。<br>
-          <span style="opacity:0.85;">版本 v2.1：自动记忆上次做题位置 · 首次做错自动入错题本，每题须反复写对满 3 遍才标为「已掌握」。</span>
+          <span style="opacity:0.85;">版本 v2.2：刷题页写错自动入错题本且须当场写对解锁下一题 · 独立「📕 错题本」系统写对满 3 遍正式移出并标为掌握 · 自动记忆进度。</span>
         </div>
         <div class="settings-actions">
           <button class="btn btn-soft" id="btn-export" type="button">📤 导出进度</button>
