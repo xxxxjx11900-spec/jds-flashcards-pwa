@@ -123,14 +123,33 @@ button, input, select, textarea {
 .nav-tab {
   border: none;
   background: transparent;
-  padding: 6px 12px;
+  padding: 6px 10px;
   border-radius: 9px;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--muted);
   cursor: pointer;
   transition: all 0.16s ease;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+
+.nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .nav-tab.active {
@@ -1559,11 +1578,184 @@ button, input, select, textarea {
   color: var(--muted);
 }
 
+.btn-locked {
+  background: #f0f2f1;
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.correction-banner {
+  background: #fff7ed;
+  border: 1px solid #f5cba0;
+  color: #9a4708;
+  border-radius: 11px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.correction-banner.done {
+  background: var(--ok-soft);
+  border-color: #a9dfc1;
+  color: #125633;
+}
+
+/* ===== INDEPENDENT WRONG-BOOK SYSTEM ===== */
+.wb-hero-card {
+  background: linear-gradient(135deg, #8e241b 0%, #b93a2d 100%);
+  color: #fff;
+  border-radius: 16px;
+  padding: 17px 18px 15px;
+  box-shadow: 0 6px 20px rgba(142, 36, 27, 0.18);
+  margin-bottom: 12px;
+}
+
+.wb-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wb-hero-title {
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.wb-hero-sub {
+  font-size: 12.5px;
+  opacity: 0.92;
+  margin-top: 4px;
+}
+
+.wb-hero-stats {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.wb-hero-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wb-hero-cta {
+  background: #fff;
+  color: #8e241b;
+  border: none;
+  border-radius: 999px;
+  padding: 8px 16px;
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+
+.wb-hero-cta.secondary {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  box-shadow: none;
+}
+
+.wb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 8px;
+}
+
+.wb-list-card {
+  width: 100%;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--danger);
+  border-radius: 13px;
+  padding: 12px 14px;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+  transition: border-color 0.15s, transform 0.12s;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-list-card:hover {
+  border-color: var(--danger);
+  transform: translateY(-1px);
+}
+
+.wb-list-card.graduated-card {
+  border-left-color: var(--ok);
+  cursor: default;
+}
+
+.wb-list-card.graduated-card:hover {
+  border-color: var(--border);
+  border-left-color: var(--ok);
+  transform: none;
+}
+
+.wb-list-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wb-list-q {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.wb-list-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+
+.wb-drill-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.wb-drill-card {
+  border-top: 3px solid var(--danger);
+}
+
+.wb-drill-card.graduated {
+  border-top-color: var(--ok);
+}
+
 /* ===== MOBILE RESPONSIVE ===== */
 @media (max-width: 640px) {
   .resume-sub {
     max-width: 100%;
     white-space: normal;
+  }
+  .nav-tab {
+    flex: 1;
+    padding: 6px 2px;
+    font-size: 12px;
   }
   .topbar {
     flex-wrap: wrap;
