@@ -1381,8 +1381,190 @@ button, input, select, textarea {
   transform: translateX(-50%) translateY(0);
 }
 
+/* ===== RESUME CARD & MODAL & 3-PASS WRONG BOOK ===== */
+.resume-card {
+  background: var(--surface);
+  border: 1.5px solid #9ecfc1;
+  background: linear-gradient(135deg, #f2faf7 0%, #ffffff 100%);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  box-shadow: var(--shadow);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.resume-info {
+  flex: 1;
+  min-width: 200px;
+}
+
+.resume-title {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--primary-dark);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.resume-sub {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 440px;
+}
+
+.resume-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.fc-resume-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  background: var(--primary-soft);
+  border: 1px solid #bfe0d6;
+  color: var(--primary-dark);
+  border-radius: 12px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.modal-card.modal-compact {
+  max-width: 440px;
+}
+
+.resume-modal-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.resume-snapshot {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 11px 13px;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+.resume-snapshot-q {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.resume-modal-btns {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.resume-modal-btns .btn {
+  width: 100%;
+  padding: 11px 14px;
+  font-size: 14px;
+  text-align: center;
+}
+
+.deck-tile.deck-mastered {
+  border-color: #93d6b3;
+  background: linear-gradient(180deg, #f1fbf5 0%, #ffffff 100%);
+}
+
+.deck-tile.deck-mastered .thin-bar-fill {
+  background: var(--ok);
+}
+
+.mastered-tag {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.cursor-tag {
+  font-size: 11px;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-weight: 600;
+}
+
+.wb-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: #fff7f5;
+  border: 1px solid #f4c7c1;
+  border-radius: 11px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  color: #8f2217;
+}
+
+.wb-strip.graduated {
+  background: var(--ok-soft);
+  border-color: #a9dfc1;
+  color: #125633;
+}
+
+.wb-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wb-pip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid #ecc0b9;
+  background: #fff;
+  color: #a94438;
+}
+
+.wb-pip.done {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #fff;
+}
+
+.rate-btn.rate-locked {
+  background: #f0f2f1;
+  border-color: var(--border);
+  color: var(--muted);
+}
+
 /* ===== MOBILE RESPONSIVE ===== */
 @media (max-width: 640px) {
+  .resume-sub {
+    max-width: 100%;
+    white-space: normal;
+  }
   .topbar {
     flex-wrap: wrap;
     padding: 9px 12px;
